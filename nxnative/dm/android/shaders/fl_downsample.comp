@@ -1,0 +1,25 @@
+#version 450
+// Android port: one level of the frame generation luma pyramid (Lichii
+// src/video_core/host_shaders/frame_gen_luma_downsample.comp): a 2x2 box filter
+// of the level above, or of the colour frame for the first level. The luma
+// images are RGBA16F (not R16F) so the device needs no storage-image extension.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D Source;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D Destination;
+layout(push_constant) uniform PushConstants {
+    ivec2 destination_size;
+    int is_color;
+} p;
+float Luma(ivec2 coord, ivec2 last) {
+    const vec4 texel = texelFetch(Source, clamp(coord, ivec2(0), last), 0);
+    return p.is_color != 0 ? dot(texel.rgb, vec3(0.299, 0.587, 0.114)) : texel.r;
+}
+void main() {
+    const ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(coord, p.destination_size))) return;
+    const ivec2 last = textureSize(Source, 0) - 1;
+    const ivec2 source = coord * 2;
+    const float sum = Luma(source, last) + Luma(source + ivec2(1, 0), last) +
+                      Luma(source + ivec2(0, 1), last) + Luma(source + ivec2(1, 1), last);
+    imageStore(Destination, coord, vec4(sum * 0.25));
+}

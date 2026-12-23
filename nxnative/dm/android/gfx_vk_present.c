@@ -3,12 +3,14 @@
 // presented with FIFO (vsync) pacing. Headless (dmhost from adb shell): frames are counted, and DM_VK_SHOT=n1,n2,... writes those presented frames as PPM files to
 // DM_VK_SHOT_DIR (default DM_ROOT), which is how a run without a screen is checked.
 #include "gfx_vk.h"
+#include "gfx_framegen.h"
 #include "dm_pacing.h"   // the frame-pacing policy
 #include <android/native_window.h>
 #include <jni.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <errno.h>
 #include "overlay_layout.h"
 #include "pixel_font.h"
 #include "overlay_vert.spv.h"
@@ -116,6 +118,10 @@ __attribute__((weak)) int dm_menu_lan_text(int item, char *out, int cap) { (void
 __attribute__((weak)) int dm_overlay_fps(void) { return 0; }   // front_android.c: the pause menu's Show FPS
 __attribute__((weak)) int dm_overlay_sr(void) { return 0; }   // front_android.c: the pause menu's Super resolution (settings.txt sr=)
 __attribute__((weak)) int dm_overlay_sharp(void) { return 0; }   // front_android.c: and its Sharpness (settings.txt sharpness=, percent)
+__attribute__((weak)) int dm_overlay_fg(void) { return 0; }   // front_android.c: frame generation (settings.txt framegen=, on/off)
+__attribute__((weak)) int dm_overlay_fg_type(void) { return 0; }   // 0 optical flow, 1 LSFG (fg_type=)
+__attribute__((weak)) int dm_overlay_fg_mult(void) { return 2; }   // 2..4 (fg_mult=)
+__attribute__((weak)) int dm_overlay_fg_target(void) { return 0; }   // 0..240 FPS, 0 = the multiplier (fg_target=)
 __attribute__((weak)) int dm_save_note(char *out, int cap) { if (cap > 0) out[0] = 0; return OVX_IDLE; }   // front_android.c: the save manager's rows
 __attribute__((weak)) int dm_save_rows(ov_srow rows[OVM_VIEW_ROWS]) { (void)rows; return 0; }
 __attribute__((weak)) int dm_overlay_custom(int layout, int ctl, float *x, float *y, float *s) { (void)layout; (void)ctl; (void)x; (void)y; *s = 1; return 0; }
@@ -456,6 +462,11 @@ static const char *ovm_label(int it) {
     case OVM_AUDIO: return TR("Audio output", "音频输出");
     case OVM_ZONE: return TR("Stick area", "摇杆区域");
     case OVM_DISPLAY: return TR("Display", "画面");
+    case OVM_FG: return TR("Frame generation", "帧生成");
+    case OVM_FG_TYPE: return TR("Frame type", "插帧类型");
+    case OVM_FG_MULT: return TR("Multiplier", "倍率");
+    case OVM_FG_TARGET: return TR("Target FPS", "目标帧率");
+    case OVM_FG_DLL: return TR("LSFG DLL", "LSFG DLL 路径");
     case OVM_TOUCH: return TR("Touch input", "触控输入");
     case OVM_ROW_FPS: return TR("FPS row", "帧率行");
     case OVM_ROW_SOC: return TR("SOC row", "SoC 行");
@@ -484,6 +495,7 @@ static const char *ovm_button(int it) {
     case OVM_IMPORT: return TR("Import", "导入");
     case OVM_EXTERNAL_SIZE:
     case OVM_AUDIO: return TR("Select", "选择");
+    case OVM_FG_DLL: return TR("Set", "设置");
     default: return NULL;
     }
 }
@@ -492,8 +504,10 @@ static const char *ovm_pad(int i) { return i ? TR("Label", "标签") : TR("Posit
 static const char *ovm_zone(int i) { return i ? TR("Half", "半屏") : TR("Circle", "圆圈"); }   // the sticks' touch area (dm_overlay_stick_zone); "Half screen" was the widest row, and the widest row sets every label's size (ov_menu_panel)
 static const char *ovm_display(int i) { return i == OV_STRETCH ? TR("Stretch", "拉伸") : i == OV_FILL ? TR("Fill", "填充") : TR("Fit", "适应"); }   // (overlay_layout.h ov_fit)
 static const char *ovm_menu_btn(int i) { return i ? TR("Auto-hide", "自动隐藏") : TR("Shown", "显示"); }   // the on-screen menu button in play (front_android.c dm_menu_btn_autohide)
-static const char *ovm_seg(int it, int i) { return it == OVM_DISPLAY ? ovm_display(i) : it == OVM_MODE ? ovm_mode(i) : it == OVM_PAD ? ovm_pad(i) : it == OVM_ZONE ? ovm_zone(i) : ovm_menu_btn(i); }   // a segmented row's names
-static int ovm_segs(int it) { return it == OVM_DISPLAY ? OV_DISPLAY_N : it == OVM_MODE || it == OVM_PAD || it == OVM_ZONE || it == OVM_MENU_BTN ? 2 : 0; }   // its segments (0: not a segmented row)
+static const char *ovm_fg_type(int i) { return i ? "LSFG" : TR("Flow", "光流"); }   // front_android.c dm_overlay_fg_type
+static const char *ovm_fg_mult(int i) { return i == 0 ? "2x" : i == 1 ? "3x" : "4x"; }   // front_android.c dm_overlay_fg_mult
+static const char *ovm_seg(int it, int i) { return it == OVM_DISPLAY ? ovm_display(i) : it == OVM_MODE ? ovm_mode(i) : it == OVM_PAD ? ovm_pad(i) : it == OVM_ZONE ? ovm_zone(i) : it == OVM_FG_TYPE ? ovm_fg_type(i) : it == OVM_FG_MULT ? ovm_fg_mult(i) : ovm_menu_btn(i); }   // a segmented row's names
+static int ovm_segs(int it) { return it == OVM_DISPLAY ? OV_DISPLAY_N : it == OVM_FG_MULT ? 3 : it == OVM_MODE || it == OVM_PAD || it == OVM_ZONE || it == OVM_MENU_BTN || it == OVM_FG_TYPE ? 2 : 0; }   // its segments (0: not a segmented row)
 static float ovm_seg_w(int it, int is) { float w = 0; for (int k = 0; k < ovm_segs(it); k++) w = fmaxf(w, cv_text_w(ovm_seg(it, k), is)); return w; }   // the widest one's text
 static int ov_val_n(int it) { return it == OVM_POS ? FPSO_POS_N : it == OVM_COLOUR ? FPSO_COLOUR_N : it == OVM_OUTLINE ? FPSO_OUTLINE_N : it == OVM_SIZE ? FPSO_SIZE_N : 0; }   // the choice rows' values
 static const char *ov_val_name(int it, int v) {
@@ -523,6 +537,7 @@ static void ov_menu_panel(const ov_canvas *cv, int st, int position) {
                      : sw + gap + fmaxf(cv_text_w(TR("ON", "开"), is), cv_text_w(TR("OFF", "关"), is));
             need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f)
                               : i == OVM_SHARP   ? fmaxf(lw / 0.38f, cv_text_w("100%", is) / 0.14f)
+                              : i == OVM_FG_TARGET ? fmaxf(lw / 0.38f, fmaxf(cv_text_w(TR("Auto", "自动"), is), cv_text_w("240", is)) / 0.14f)
                               : lw + gap + cw + rh * 0.3f);
         }
         if (need <= rw) break;
@@ -582,15 +597,20 @@ static void ov_menu_panel(const ov_canvas *cv, int st, int position) {
             continue;
         }
         cv_text(target, r[0] + rh * 0.15f, cy, lbl, is, row == sel ? C_WHITE : C_DIM);
-        if (it == OVM_OPACITY || it == OVM_SHARP) {   // a slider: its track, filled to the value, the knob and the percent
-            int val = it == OVM_OPACITY ? op : (st >> 9 & 7) * 25;
-            float span = it == OVM_OPACITY ? (float)(OV_OPACITY_MAX - OV_OPACITY_MIN) : 100.0f, lvl = it == OVM_OPACITY ? (float)(op - OV_OPACITY_MIN) : (float)val;
-            float t[3]; ov_menu_track(paint_p, slot, t); float f = lvl / span, th = fmaxf(2, rh * 0.08f), kr = rh * 0.20f;
+        if (it == OVM_OPACITY || it == OVM_SHARP || it == OVM_FG_TARGET) {   // a slider: its track, filled to the value, the knob and the value
+            int val, lo, hi;
+            if (it == OVM_OPACITY) { val = op; lo = OV_OPACITY_MIN; hi = OV_OPACITY_MAX; }
+            else if (it == OVM_SHARP) { val = (st >> 9 & 7) * 25; lo = 0; hi = 100; }
+            else { val = dm_overlay_fg_target(); lo = 0; hi = 240; }
+            float t[3]; ov_menu_track(paint_p, slot, t); float f = (float)(val - lo) / (float)(hi - lo), th = fmaxf(2, rh * 0.08f), kr = rh * 0.20f;
             f = f < 0 ? 0 : f > 1 ? 1 : f;
             cv_rrect(target, t[0], t[1] - th / 2, t[0] + t[2], t[1] + th / 2, th / 2, C_OFF);
             cv_rrect(target, t[0], t[1] - th / 2, t[0] + f * t[2], t[1] + th / 2, th / 2, C_ACCENT);
             cv_disc(target, t[0] + f * t[2], t[1], kr, C_WHITE);
-            char v[8]; snprintf(v, sizeof v, "%d%%", val); cv_text(target, x1 - cv_text_w(v, is), cy, v, is, C_WHITE);
+            char v[16];
+            if (it == OVM_FG_TARGET) { if (val) snprintf(v, sizeof v, "%d", val); else snprintf(v, sizeof v, "%s", TR("Auto", "自动")); }
+            else snprintf(v, sizeof v, "%d%%", val);
+            cv_text(target, x1 - cv_text_w(v, is), cy, v, is, C_WHITE);
         } else if (it == OVM_EXPORT && (st >> 20 & 7) != OVX_IDLE) {   // the export's outcome in place of its button: its name, or why there is none
             char nm[64], v[80]; int x = dm_save_note(nm, sizeof nm), vs = is;
             snprintf(v, sizeof v, "%s", x == OVX_BUSY ? TR("Exporting...", "导出中...") : x == OVX_DONE ? nm : x == OVX_NOSAVE ? TR("No save yet", "还没有存档") : TR("Failed", "失败"));
@@ -616,13 +636,13 @@ static void ov_menu_panel(const ov_canvas *cv, int st, int position) {
         } else if (btn) {   // a button
             float bw = cv_text_w(btn, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.30f, bw, rh * 0.60f}; cv_button(target, b, btn, 0, 0);
         } else if (ovm_segs(it)) {   // segments, the current one filled: handheld (performance) | docked (resolution); by position | by label; circle | half screen; fit | fill | stretch; shown | auto-hide
-            int n = ovm_segs(it), cur = it == OVM_DISPLAY ? dm_overlay_display() % OV_DISPLAY_N : it == OVM_MODE ? st >> 2 & 1 : it == OVM_PAD ? st >> 28 & 1 : it == OVM_ZONE ? dm_overlay_stick_zone() != 0 : dm_menu_btn_autohide() != 0;
+            int n = ovm_segs(it), cur = it == OVM_DISPLAY ? dm_overlay_display() % OV_DISPLAY_N : it == OVM_FG_TYPE ? dm_overlay_fg_type() : it == OVM_FG_MULT ? dm_overlay_fg_mult() - 2 : it == OVM_MODE ? st >> 2 & 1 : it == OVM_PAD ? st >> 28 & 1 : it == OVM_ZONE ? dm_overlay_stick_zone() != 0 : dm_menu_btn_autohide() != 0;
             float hh = rh * 0.46f, segw = ovm_seg_w(it, is) + sh, x0 = x1 - n * segw;
             cv_rrect(target, x0, cy - hh / 2, x1, cy + hh / 2, hh / 2, C_OFF);
             cv_rrect(target, x0 + cur * segw, cy - hh / 2, x0 + (cur + 1) * segw, cy + hh / 2, hh / 2, C_ACCENT);
             for (int k = 0; k < n; k++) cv_text(target, x0 + k * segw + (segw - cv_text_w(ovm_seg(it, k), is)) / 2, cy, ovm_seg(it, k), is, k == cur ? C_WHITE : C_DIM);
         } else {   // a switch
-            int on = it == OVM_TOUCH ? dm_touch_passthrough() : it == OVM_LAN_ON ? dm_menu_lan_available() >> 1 & 1 : it == OVM_LAN_PS ? dm_menu_lan_available() >> 12 & 1 : it >= OVM_ROW_FPS && it <= OVM_ROW_GRAPH ? fpso_rows(fo) >> (it - OVM_ROW_FPS) & 1 : st >> ovm_bit(it) & 1; float sx0 = x1 - sw;
+            int on = it == OVM_TOUCH ? dm_touch_passthrough() : it == OVM_FG ? dm_overlay_fg() : it == OVM_LAN_ON ? dm_menu_lan_available() >> 1 & 1 : it == OVM_LAN_PS ? dm_menu_lan_available() >> 12 & 1 : it >= OVM_ROW_FPS && it <= OVM_ROW_GRAPH ? fpso_rows(fo) >> (it - OVM_ROW_FPS) & 1 : st >> ovm_bit(it) & 1; float sx0 = x1 - sw;
             cv_rrect(target, sx0, cy - sh / 2, x1, cy + sh / 2, sh / 2, on ? C_ACCENT : C_OFF);
             cv_disc(target, on ? x1 - sh / 2 : sx0 + sh / 2, cy, sh / 2 - fmaxf(2, sh * 0.1f), on ? C_WHITE : C_KNOB_OFF);
             const char *word = on ? TR("ON", "开") : TR("OFF", "关"); cv_text(target, sx0 - gap - cv_text_w(word, is), cy, word, is, on ? C_WHITE : C_DIM);
@@ -1175,7 +1195,14 @@ static uint64_t pace_cadence(pace_cad *c, uint64_t now, uint64_t per, uint64_t r
     c->target = t;
     return t;
 }
-static uint64_t pace_desired(double period) {   // the frame's desired present time (0 = none)
+// The present calls' times for DM_VK_PACE_LOG (lead from the call to the earliest present). The call time is recorded by
+// pace_note_call just before the present, not when the desired time is planned: frame generation plans the real frame
+// before it presents the generated ones, and the real frame's ID must keep its own call time.
+static uint64_t g_call_ns[64]; static uint32_t g_call_id[64];
+static void pace_note_call(uint32_t id) { g_call_ns[id % 64] = mono_ns(); g_call_id[id % 64] = id; }
+// plan: 1 = also advance the cadence and return the desired time; 0 = only poll the display timing and refresh
+// (frame generation schedules its own presents between the real frames, but still needs the display times).
+static uint64_t pace_step(double period, int plan) {   // the frame's desired present time (0 = none)
     if (!V.has_dtiming || !g_swap) return 0;
     if (g_pace_n % 30 == 0) { const char *e = getenv("DM_VK_PACE"); g_pace_on = !(e && !atoi(e)); }
     if (!g_refresh_ns || g_pace_n % 120 == 0) {
@@ -1191,13 +1218,13 @@ static uint64_t pace_desired(double period) {   // the frame's desired present t
     }
     // DM_VK_PACE_LOG=1 (live): per 600 frames, the measured lead (each frame's earliest possible present time after its present call) and the driver's present margin,
     // and each resync with the predicted shortfall
-    static uint64_t call_ns[64]; static uint32_t call_id[64]; static double lead_min = 1e9, lead_max, marg_min = 1e9, lead_sum; static int lead_n;
+    static double lead_min = 1e9, lead_max, marg_min = 1e9, lead_sum; static int lead_n;
     int plog = 0; { const char *e = getenv("DM_VK_PACE_LOG"); plog = e && atoi(e); }
     VkPastPresentationTimingGOOGLE pt[16]; uint32_t np = 16;
     if (vkGetPastPresentationTimingGOOGLE(V.dev, g_swap, &np, pt) >= 0)
         for (uint32_t i = 0; i < np; i++) {
-            if (plog && call_id[pt[i].presentID % 64] == pt[i].presentID && pt[i].earliestPresentTime) {
-                double l = ((double)pt[i].earliestPresentTime - (double)call_ns[pt[i].presentID % 64]) / 1e6, m = pt[i].presentMargin / 1e6;
+            if (plog && g_call_id[pt[i].presentID % 64] == pt[i].presentID && pt[i].earliestPresentTime) {
+                double l = ((double)pt[i].earliestPresentTime - (double)g_call_ns[pt[i].presentID % 64]) / 1e6, m = pt[i].presentMargin / 1e6;
                 if (l < lead_min) lead_min = l; if (l > lead_max) lead_max = l; if (m < marg_min) marg_min = m; lead_sum += l; lead_n++;
             }
             present_time_record(pt[i].presentID, pt[i].actualPresentTime);
@@ -1210,10 +1237,10 @@ static uint64_t pace_desired(double period) {   // the frame's desired present t
               lead_min, lead_sum / lead_n, lead_max, marg_min, lead_n, g_refresh_ns / 1e6);
         lead_min = marg_min = 1e9; lead_max = lead_sum = 0; lead_n = 0;
     }
-    call_ns[g_pace_id % 64] = mono_ns(); call_id[g_pace_id % 64] = g_pace_id;   // this frame's present ID (the caller takes it first)
     if (g_pace_n % 600 == 0) VKLOG("[perf] display timing: %llu frames, %llu resyncs, %llu shown a vsync or more after their time, %llu pulled a vsync earlier, %llu left out (cumulative)%s",
                                    (unsigned long long)g_pace_n, (unsigned long long)g_pace_resync, (unsigned long long)g_pace_slip, (unsigned long long)g_cad.pulls,
                                    (unsigned long long)g_cad.drops, g_pace_on ? "" : "; off (DM_VK_PACE=0)");
+    if (!plan) return 0;
     if (!g_pace_on || !g_refresh_ns || !g_pace_anchor || period <= 0) { g_cad.target = 0; g_cad.drop = 0; return 0; }
     // The earliest vsync this frame can make: its GPU work (submitted just before), the blit, then the latch a vsync before it is shown. When the cadence's next vsync is
     // earlier, the cadence restarts half a vsync further out than that, so the next frames have room for the jitter: restarting at the earliest itself made 31 long frames
@@ -1227,8 +1254,14 @@ static uint64_t pace_desired(double period) {   // the frame's desired present t
                                                   g_cad.pend_min / 1e6, (unsigned long long)g_cad.hold);
     return t - r / 2;
 }
+static uint64_t pace_desired(double period) { return pace_step(period, 1); }
+static void pace_poll(double period) { (void)pace_step(period, 0); }
 // pace_cadence asked to leave one frame out (60 fps on a 60 Hz panel): present_window takes it before acquiring an image
 static int pace_drop_take(void) { if (!g_cad.drop) return 0; g_cad.drop = 0; return 1; }
+static uint64_t refresh_period_ns(void) {   // the display's refresh, for frame generation before it plans (and the normal pace's value)
+    if (V.has_dtiming && g_swap) { VkRefreshCycleDurationGOOGLE rc; if (vkGetRefreshCycleDurationGOOGLE(V.dev, g_swap, &rc) == VK_SUCCESS && rc.refreshDuration > 1000000) g_refresh_ns = rc.refreshDuration; }
+    return g_refresh_ns;
+}
 // ---- super resolution (the pause menu's Super resolution, settings.txt sr): the game's picture goes into the window's larger picture rectangle through
 // SGSR 1.0's edge-direction filter (dm/android/shaders/sr.frag: one pass, its 12 taps as four textureGather reads, upscale and sharpening together)
 // instead of the hardware blit, which only bilinearly enlarges. It is one draw in the present's own submission, into the swapchain image (or the
@@ -1415,8 +1448,9 @@ static void lp_take(uint32_t k) {   // the slot's fence has signalled: its copy 
     else VKLOG("[perf] input to screen, probe %llu: no frame stood out of the change before the event (%d pixels a frame)", (unsigned long long)g_lp.ev_n, before);
     g_lp.ev_on = 0; g_lp.ev_base = 0; atomic_store(&g_lp.ev_ns, 0);
 }
-static void present_window(vkimg_t *im, const int crop[4], double period, uint64_t ticket) {   // period: the game's frame period (s); < 0 for a redraw (ticket 0)
-    if (period >= 0 && pace_drop_take()) return;   // left out for latency (pace_cadence): the next frame takes its vsync
+static void present_window(vkimg_t *im, const int crop[4], double period, uint64_t ticket, uint64_t desired_ns, int generated) {   // period: the game's frame period (s); < 0 for a redraw (ticket 0)
+    // desired_ns: the frame's due time, 0 = plan it with the normal cadence (frame generation schedules its own presents)
+    if (period >= 0 && !desired_ns && !generated && pace_drop_take()) return;   // left out for latency (pace_cadence): the next frame takes its vsync
     uint32_t k = g_pi++ % 8;
     lat_mark(ticket, 1);
     // A redraw is not worth a freeze: this device's kgsl or compositor can hold a fence or a buffer for half a second, and waiting it out stalls the whole menu. Wait
@@ -1545,10 +1579,10 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
     r = vkQueueSubmit(V.q, 1, &si, g_pfence[k]);
     if (r) { pthread_mutex_unlock(&g_vk_queue_mu); VKRED_ONCE(91, "present submit failed (%d)", r); return; }
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &g_done_sem[k], 1, &g_swap, &idx, NULL};
-    uint32_t pid = ++g_pace_id;   // before pace_desired, which keys its call times by it (an initializer's order of evaluation is unspecified)
-    VkPresentTimeGOOGLE ptm = {pid, period >= 0 ? pace_desired(period) : 0};
+    uint32_t pid = ++g_pace_id;   // this present's ID, recorded for the pace log just before the call
+    VkPresentTimeGOOGLE ptm = {pid, desired_ns ? desired_ns : (period >= 0 ? pace_desired(period) : 0)};
     VkPresentTimesInfoGOOGLE pti = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, NULL, 1, &ptm};
-    if (V.has_dtiming) pi.pNext = &pti;
+    if (V.has_dtiming) { pi.pNext = &pti; pace_note_call(pid); }
     r = vkQueuePresentKHR(V.q, &pi);
     if (V.has_dtiming && r >= 0) present_time_map(ptm.presentID, ticket);
     pthread_mutex_unlock(&g_vk_queue_mu);
@@ -1599,15 +1633,22 @@ void vk_window_lost(void) { pthread_mutex_lock(&g_present_mu); swap_destroy(); g
 // swapchain's fences (a FIFO swapchain blocks there until a vsync); the window texture is not drawn again before its blit, because NVN's acquire waits for
 // its ticket (mtl_present_wait), and the blit's submission comes after the frame's own on the one queue. DM_VK_SYNC_PRESENT=1 presents on the game thread.
 #define PQ_N 4
-static struct { vkimg_t *im; int crop[4], has_crop; uint64_t n; double period; } g_pq[PQ_N];
+static struct { vkimg_t *im; int crop[4], has_crop; uint64_t n; double period; uint64_t enqueue_ns; } g_pq[PQ_N];
 static uint64_t g_pq_head, g_pq_tail, g_pq_done;   // queued [tail, head), presents up to ticket g_pq_done are blitted
+static _Atomic uint64_t g_pq_blocked_ns;   // time the game thread waited for a queue slot since the last frame (Lichii's TakeBlockedTime)
 static pthread_mutex_t g_pq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pq_cv = PTHREAD_COND_INITIALIZER;
 // While the game is held (the pause menu) no frame comes: dm_overlay_redraw presents the last one again with what the overlay now shows.
 static _Atomic int g_redraw;
 void dm_overlay_redraw(void) { atomic_store(&g_redraw, 1); pthread_mutex_lock(&g_pq_mu); pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); }
+static void sleep_until_ns(uint64_t ns) {   // the frame-generation present schedule's due time
+    struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+}
 static void *present_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk present");
     typeof(g_pq[0]) last = {0};
+    uint64_t fg_next_present = 0;   // frame generation's present schedule (CLOCK_MONOTONIC ns)
+    int fg_was_active = 0;
     for (;;) {
         pthread_mutex_lock(&g_pq_mu);
         while (g_pq_tail == g_pq_head && !atomic_load(&g_redraw)) {
@@ -1622,12 +1663,62 @@ static void *present_thread(void *arg) {
         atomic_store(&g_redraw, 0);
         if (g_pq_tail == g_pq_head) {   // a redraw, no new frame
             pthread_mutex_unlock(&g_pq_mu);
-            if (last.im) { pthread_mutex_lock(&g_present_mu); if (swap_make()) present_window(last.im, last.has_crop ? last.crop : NULL, -1, 0); pthread_mutex_unlock(&g_present_mu); }
+            if (last.im) { pthread_mutex_lock(&g_present_mu); if (swap_make()) present_window(last.im, last.has_crop ? last.crop : NULL, -1, 0, 0, 0); pthread_mutex_unlock(&g_present_mu); }
             continue;
         }
         typeof(g_pq[0]) e = g_pq[g_pq_tail % PQ_N];
         pthread_mutex_unlock(&g_pq_mu);
-        if (e.im) { last = e; pthread_mutex_lock(&g_present_mu); if (swap_make()) present_window(e.im, e.has_crop ? e.crop : NULL, e.period, e.n); pthread_mutex_unlock(&g_present_mu); }
+        if (e.im) {
+            fg_prepared fp; memset(&fp, 0, sizeof fp);
+            int active = 0;
+            pthread_mutex_lock(&g_present_mu);
+            if (swap_make()) {
+                const uint64_t refresh = refresh_period_ns();
+                const uint64_t guest_ns = e.period > 0 ? (uint64_t)(e.period * 1.0e9) : 0;
+                const uint64_t stamp = e.enqueue_ns ? e.enqueue_ns : mono_ns();
+                const uint64_t blocked = atomic_exchange(&g_pq_blocked_ns, 0);
+                if (fg_prepare(e.im, stamp, e.period, blocked, guest_ns, refresh, &fp) && fp.current) {
+                    active = 1;
+                    const int generations = fp.generations;
+                    if (generations > 0) {
+                        // The frame copy is submitted: the game may draw into its window texture again. Present the generated frames and the
+                        // copy of the real one from the chain; the ticket is complete when the copy is queued, not after the last present.
+                        pthread_mutex_lock(&g_pq_mu);
+                        if (e.n > g_pq_done) g_pq_done = e.n;
+                        pthread_cond_broadcast(&g_pq_cv);
+                        pthread_mutex_unlock(&g_pq_mu);
+                    }
+                    if (!fg_was_active) { fg_next_present = 0; pace_drop_take(); }
+                    fg_was_active = 1;
+                    pace_poll(e.period);   // display timing and refresh, without the normal cadence: this schedule spaces the presents itself
+                    const double interval = fg_frame_interval();
+                    uint64_t period_ns =
+                        interval > 0 ? (uint64_t)(interval * 1.0e9)
+                                     : (e.period > 0 ? (uint64_t)(e.period * 1.0e9) : 16666667ull);
+                    if (period_ns < 1000000) period_ns = 16666667ull;
+                    const uint64_t spacing = period_ns / (uint64_t)(generations + 1);
+                    const uint64_t now = mono_ns();
+                    const uint64_t start = now > fg_next_present ? now : fg_next_present;
+                    for (int i = 0; i < generations; i++) {
+                        const uint64_t due = start + (uint64_t)i * spacing;
+                        sleep_until_ns(due);
+                        present_window(fp.generated[i], e.has_crop ? e.crop : NULL, e.period, 0, due, 1);
+                    }
+                    const uint64_t due = start + (uint64_t)generations * spacing;
+                    sleep_until_ns(due);
+                    // With no generated frame the game's own image is shown (the chain only kept its copy for the history).
+                    present_window(generations ? fp.current : e.im, e.has_crop ? e.crop : NULL, e.period, e.n, due, 0);
+                    fg_next_present = start + period_ns;
+                    last = e; if (generations) last.im = fp.current;   // a pause-menu redraw shows the real frame last shown
+                }
+            }
+            if (!active) {
+                if (fg_was_active) { fg_was_active = 0; fg_next_present = 0; pace_reset(); }
+                if (g_win) { if (swap_make()) present_window(e.im, e.has_crop ? e.crop : NULL, e.period, e.n, 0, 0); }
+                last = e;
+            }
+            pthread_mutex_unlock(&g_present_mu);
+        }
         pthread_mutex_lock(&g_pq_mu); g_pq_tail++; g_pq_done = e.n; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }
     return NULL;
@@ -1637,14 +1728,16 @@ static uint64_t present_enqueue(vkimg_t *im, const int crop[4], uint64_t n, doub
     static int sync = -1; static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (sync < 0) sync = getenv("DM_VK_SYNC_PRESENT") != NULL;
     if (sync || !dm_front_window()) {   // headless: nothing to show; or presenting on this thread
-        if (sync && im) { pthread_mutex_lock(&g_present_mu); if (swap_make()) present_window(im, crop, period, n); pthread_mutex_unlock(&g_present_mu); }
+        if (sync && im) { pthread_mutex_lock(&g_present_mu); if (swap_make()) present_window(im, crop, period, n, 0, 0); pthread_mutex_unlock(&g_present_mu); }
         pthread_mutex_lock(&g_pq_mu); if (g_pq_tail == g_pq_head) g_pq_done = n; pthread_mutex_unlock(&g_pq_mu);   // done at once (after any queued ones)
         return n;
     }
     pthread_once(&once, present_thread_start);
     pthread_mutex_lock(&g_pq_mu);
-    while (g_pq_head - g_pq_tail >= PQ_N) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // never more than PQ_N frames behind
-    typeof(g_pq[0]) *e = &g_pq[g_pq_head % PQ_N]; e->im = im; e->n = n; e->period = period; e->has_crop = crop != NULL; if (crop) memcpy(e->crop, crop, sizeof e->crop);
+    { const uint64_t w0 = mono_ns();
+      while (g_pq_head - g_pq_tail >= PQ_N) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // never more than PQ_N frames behind
+      const uint64_t w1 = mono_ns(); if (w1 > w0) atomic_fetch_add(&g_pq_blocked_ns, w1 - w0); }
+    typeof(g_pq[0]) *e = &g_pq[g_pq_head % PQ_N]; e->im = im; e->n = n; e->period = period; e->enqueue_ns = mono_ns(); e->has_crop = crop != NULL; if (crop) memcpy(e->crop, crop, sizeof e->crop);
     g_pq_head++; pthread_cond_broadcast(&g_pq_cv);
     pthread_mutex_unlock(&g_pq_mu);
     return n;

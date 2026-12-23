@@ -47,6 +47,7 @@ static int g_menu_reveal_ptr = -1;
 #define MENU_FADE_NS    500000000ll
 static _Atomic int g_cust[2][2][OV_N][4];
 static _Atomic int g_set_rumble, g_set_fps, g_set_sr, g_set_labels, g_menu_tab, g_sv_st, g_set_zone, g_set_touch, g_set_display, g_fps_ver, g_stick_at[2][2], g_menu;
+static _Atomic int g_set_fg, g_set_fg_type, g_set_fg_mult = 2;
 static _Atomic int g_menu_exit_armed;   // front_android.c: Exit game armed (one press; the next press on it ends the game)
 static int layout, saves;
 int dm_menu_external_size_available(void) { return 0; }
@@ -80,6 +81,10 @@ static void *lan_name_entry(void *arg) { return arg; }   // the user name's text
 #define pthread_create(t, attr, fn, arg) ((void)(t), (void)(attr), (void)(fn), (void)(arg), 1)
 #define pthread_detach(t) ((void)(t))
 static void menu_display(int v) { atomic_store(&g_set_display, v); }
+static void menu_fg(int v) { atomic_store(&g_set_fg, v); }
+static void menu_fg_type(int v) { atomic_store(&g_set_fg_type, v); }
+static void menu_fg_mult(int v) { atomic_store(&g_set_fg_mult, v); }
+static void fg_dll_choose(void) {}
 static int fps_opt_press(int item) { (void)item; return 0; }
 static void ed_open(void) {}
 static void sp_open(void) {}

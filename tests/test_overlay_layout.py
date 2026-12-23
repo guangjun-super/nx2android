@@ -99,23 +99,23 @@ int main(void) {
     assert(ov_drag_pos(1100, 600, 1013, 50) == 506.5f);
     assert(ov_drag_pos(1100, 505, 1013, 50) == 508);
 
-    // Thirteen logical rows a tab (five visible, scrolling; the Multiplayer tab fills them): Gamepad has Touch input and Menu button after Show gamepad, Stick area after
+    // Fourteen logical rows a tab (five visible, scrolling; the Multiplayer tab fills them): Gamepad has Touch input and Menu button after Show gamepad, Stick area after
     // Edit layout, and Audio output (when available) in its ninth row, the rest of its rows empty
     assert(ov_menu_item(0, OVM_ROWS - 1) == OVM_RESUME);
-    assert(ov_menu_item(1, 1) == OVM_FPS && ov_menu_item(1, 2) == OVM_SR && ov_menu_item(1, 3) == OVM_SHARP && ov_menu_item(1, 4) == OVM_DISPLAY && ov_menu_item(1, 7) == OVM_IMPORT && ov_menu_item(1, 8) == -1 && ov_menu_item(1, 9) == -1 && ov_menu_item(1, OVM_ROWS - 2) == -1);
+    assert(ov_menu_item(1, 1) == OVM_FPS && ov_menu_item(1, 2) == OVM_SR && ov_menu_item(1, 3) == OVM_SHARP && ov_menu_item(1, 4) == OVM_FG && ov_menu_item(1, 5) == OVM_FG_TYPE && ov_menu_item(1, 6) == OVM_FG_MULT && ov_menu_item(1, 7) == OVM_FG_TARGET && ov_menu_item(1, 8) == OVM_FG_DLL && ov_menu_item(1, 9) == OVM_DISPLAY && ov_menu_item(1, 10) == OVM_MODE && ov_menu_item(1, 11) == OVM_EXPORT && ov_menu_item(1, 12) == OVM_IMPORT && ov_menu_item(1, 13) == -1 && ov_menu_item(1, 14) == -1);
     assert(ov_menu_item(0, 1) == OVM_OVERLAY && ov_menu_item(0, 2) == OVM_TOUCH && ov_menu_item(0, 3) == OVM_MENU_BTN && ov_menu_item(0, 4) == OVM_OPACITY && ov_menu_item(0, 5) == OVM_EDIT && ov_menu_item(0, 6) == OVM_ZONE && ov_menu_item(0, 7) == OVM_RUMBLE);
     menu_btn_available = 0;
     assert(ov_menu_item(0, 3) == -1);
     menu_btn_available = 1;
     // a profile that pins the operation mode (DM_OPMODE_LOCK): the Game tab has no Mode row
-    assert(ov_menu_item(1, 5) == OVM_MODE);
+    assert(ov_menu_item(1, 10) == OVM_MODE);
     mode_available = 0;
-    assert(ov_menu_item(1, 5) == -1 && ov_menu_body_count(1) == 6);
+    assert(ov_menu_item(1, 10) == -1 && ov_menu_body_count(1) == 11);
     mode_available = 1;
     audio_available = 0;
     assert(ov_menu_item(0, 9) == -1);
     audio_available = 1;
-    assert(ov_menu_item(0, 9) == OVM_AUDIO && ov_menu_item(0, 8) == OVM_PAD && ov_menu_item(0, OVM_ROWS - 2) == -1);
+    assert(ov_menu_item(0, 9) == OVM_AUDIO && ov_menu_item(0, 8) == OVM_PAD && ov_menu_item(0, 10) == -1 && ov_menu_item(0, 13) == -1 && ov_menu_item(0, OVM_ROWS - 2) == -1);
     ui_zh = 0;
     assert(!strcmp(OVM_TAB_NAMES[0], "Gamepad") && !strcmp(OVM_TAB_NAMES[1], "Game") && !strcmp(OVM_TAB_NAMES[2], "Counter") && !strcmp(OVM_TAB_NAMES[3], "Style"));
     assert(!strcmp(FPSO_POS_NAMES[0], "Top left") && !strcmp(FPSO_SIZE_NAMES[3], "Extra large"));
@@ -126,11 +126,11 @@ int main(void) {
     assert(!strcmp(TR("Resume", "继续游戏"), "继续游戏"));
     ui_zh = 0;
     extra_available = 1;
-    assert(ov_menu_item(1, 8) == OVM_EXTERNAL_SIZE && OVM_VIEW_ROWS == 7);
+    assert(ov_menu_item(1, 13) == OVM_EXTERNAL_SIZE && OVM_VIEW_ROWS == 7);
     float panel[4], hit[4]; ov_menu_rect(1280, 720, panel);
     int offset = ov_menu_scroll_limit(1);
-    assert(ov_menu_scroll_rowrect(panel, 1, offset, 8, hit));
-    assert(ov_menu_scroll_row_at(hit[0]+hit[2]/2, hit[1]+hit[3]/2, 1280, 720, 1, offset) == 8);
+    assert(ov_menu_scroll_rowrect(panel, 1, offset, 13, hit));
+    assert(ov_menu_scroll_row_at(hit[0]+hit[2]/2, hit[1]+hit[3]/2, 1280, 720, 1, offset) == 13);
     extra_available = 0;
     const float screens[][2] = {{915, 412}, {1216, 760}, {2400, 1080}, {1080, 2400}};
     for (unsigned s = 0; s < sizeof screens / sizeof screens[0]; s++) {

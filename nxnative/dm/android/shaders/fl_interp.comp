@@ -1,0 +1,85 @@
+#version 450
+// Android port: bilateral interpolation of two frames along the motion field
+// (Lichii src/video_core/host_shaders/frame_gen_interpolation.comp). The motion
+// image is RGBA16F. A 3x3 median of the motion vector suppresses outliers; a
+// sample off screen or on static content falls back to the other frame, and a
+// disagreement between the two warped samples falls back towards the nearer
+// real frame.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D CurrentFrame;
+layout(set = 0, binding = 1) uniform sampler2D PreviousFrame;
+layout(set = 0, binding = 2) uniform sampler2D MotionVectors;
+layout(set = 0, binding = 3) uniform writeonly image2D OutGeneratedFrame;
+layout(push_constant) uniform PushConstants {
+    vec2 inv_render_size;
+    vec2 render_size;
+    float blend_factor;
+    float flow_scale;
+} p;
+const float STATIC_THRESHOLD = 0.012;
+float ColorDistance(vec4 a, vec4 b) { return dot(abs(a.rgb - b.rgb), vec3(1.0 / 3.0)); }
+void insertionSort5(inout float a[5]) {
+    for (int i = 1; i < 5; i++) {
+        float key = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > key) { a[j + 1] = a[j]; j--; }
+        a[j + 1] = key;
+    }
+}
+vec2 sampleMotionMedian(vec2 uv) {
+    vec2 texel = 1.0 / vec2(textureSize(MotionVectors, 0));
+    vec4 gx0 = textureGather(MotionVectors, uv + vec2(-0.5, -0.5) * texel, 0);
+    vec4 gx1 = textureGather(MotionVectors, uv + vec2( 0.5, -0.5) * texel, 0);
+    vec4 gx2 = textureGather(MotionVectors, uv + vec2(-0.5,  0.5) * texel, 0);
+    vec4 gx3 = textureGather(MotionVectors, uv + vec2( 0.5,  0.5) * texel, 0);
+    vec4 gy0 = textureGather(MotionVectors, uv + vec2(-0.5, -0.5) * texel, 1);
+    vec4 gy1 = textureGather(MotionVectors, uv + vec2( 0.5, -0.5) * texel, 1);
+    vec4 gy2 = textureGather(MotionVectors, uv + vec2(-0.5,  0.5) * texel, 1);
+    vec4 gy3 = textureGather(MotionVectors, uv + vec2( 0.5,  0.5) * texel, 1);
+    float xs[9] = float[](gx0.w, gx1.w, gx1.z, gx0.x, texture(MotionVectors, uv).x, gx1.y, gx2.x, gx3.x, gx3.y);
+    float ys[9] = float[](gy0.w, gy1.w, gy1.z, gy0.x, texture(MotionVectors, uv).y, gy1.y, gy2.x, gy3.x, gy3.y);
+    float xlo[5] = float[](xs[0], xs[1], xs[2], xs[3], xs[4]);
+    float ylo[5] = float[](ys[0], ys[1], ys[2], ys[3], ys[4]);
+    insertionSort5(xlo); insertionSort5(ylo);
+    for (int i = 5; i < 9; i++) {
+        if (xs[i] < xlo[4]) { xlo[4] = xs[i]; insertionSort5(xlo); }
+        if (ys[i] < ylo[4]) { ylo[4] = ys[i]; insertionSort5(ylo); }
+    }
+    return vec2(xlo[4], ylo[4]);
+}
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(p.render_size.x) || pixel.y >= int(p.render_size.y)) return;
+    vec2 uv = (vec2(pixel) + 0.5) * p.inv_render_size;
+    vec2 motion = sampleMotionMedian(uv) / vec2(textureSize(MotionVectors, 0));
+    const vec4 previous_here = texture(PreviousFrame, uv);
+    const vec4 current_here = texture(CurrentFrame, uv);
+    if (ColorDistance(previous_here, current_here) < STATIC_THRESHOLD) {
+        imageStore(OutGeneratedFrame, pixel, mix(previous_here, current_here, p.blend_factor));
+        return;
+    }
+    const vec2 forward_unclamped = uv + motion * p.blend_factor;
+    const vec2 backward_unclamped = uv - motion * (1.0 - p.blend_factor);
+    const vec2 forward_uv = clamp(forward_unclamped, 0.0, 1.0);
+    const vec2 backward_uv = clamp(backward_unclamped, 0.0, 1.0);
+    const vec4 forward_color = texture(PreviousFrame, forward_uv);
+    const vec4 backward_color = texture(CurrentFrame, backward_uv);
+    bool forward_valid = forward_unclamped == forward_uv;
+    bool backward_valid = backward_unclamped == backward_uv;
+    if (length(motion * p.render_size) > 1.0) {
+        forward_valid = forward_valid &&
+                        ColorDistance(forward_color, texture(CurrentFrame, forward_uv)) >= STATIC_THRESHOLD;
+        backward_valid = backward_valid &&
+                         ColorDistance(texture(PreviousFrame, backward_uv), backward_color) >= STATIC_THRESHOLD;
+    }
+    vec4 interpolated;
+    if (forward_valid != backward_valid) {
+        interpolated = forward_valid ? forward_color : backward_color;
+    } else {
+        interpolated = mix(forward_color, backward_color, p.blend_factor);
+        const vec4 nearest = p.blend_factor < 0.5 ? previous_here : current_here;
+        interpolated = mix(interpolated, nearest,
+                           smoothstep(0.04, 0.12, ColorDistance(forward_color, backward_color)));
+    }
+    imageStore(OutGeneratedFrame, pixel, interpolated);
+}

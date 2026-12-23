@@ -1,0 +1,93 @@
+#version 450
+// Android port: one level of coarse-to-fine block matching for frame generation
+// (Lichii src/video_core/host_shaders/frame_gen_flow_search.comp). Finds, per
+// pixel of this level, the offset where PreviousLuma(p + d) best matches
+// CurrentLuma(p), in this level's pixels. The coarsest level searches every
+// offset within the radius; finer levels refine the coarser level's predictor
+// and its neighbours. The luma and motion images are RGBA16F.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D CurrentLuma;
+layout(set = 0, binding = 1) uniform sampler2D PreviousLuma;
+layout(set = 0, binding = 2) uniform sampler2D CoarseMotion;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D OutMotion;
+layout(push_constant) uniform PushConstants {
+    ivec2 size;
+    int radius;
+    int has_coarse;
+    int subpixel;
+} p;
+const float MOTION_COST = 0.002;
+const float PREDICTOR_COST = 0.01;
+const float TAP_LIMIT = 0.1;
+float current_block[25];
+float current_mean;
+float Cost(ivec2 p, ivec2 d, ivec2 last) {
+    float previous_block[25];
+    float previous_mean = 0.0;
+    int i = 0;
+    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+        const ivec2 coord = clamp(p + d + ivec2(x, y), ivec2(0), last);
+        previous_block[i] = texelFetch(PreviousLuma, coord, 0).r;
+        previous_mean += previous_block[i++];
+    }
+    previous_mean /= 25.0;
+    float sum = 0.0;
+    for (i = 0; i < 25; ++i)
+        sum += min(abs((current_block[i] - current_mean) - (previous_block[i] - previous_mean)), TAP_LIMIT);
+    return sum;
+}
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, p.size))) return;
+    const ivec2 last = p.size - 1;
+    int i = 0;
+    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+        const ivec2 coord = clamp(pixel + ivec2(x, y), ivec2(0), last);
+        current_block[i++] = texelFetch(CurrentLuma, coord, 0).r;
+    }
+    current_mean = 0.0;
+    for (int j = 0; j < 25; ++j) current_mean += current_block[j];
+    current_mean /= 25.0;
+    ivec2 best = ivec2(0);
+    float best_cost = Cost(pixel, best, last);
+    if (p.has_coarse == 0) {
+        for (int y = -p.radius; y <= p.radius; ++y) for (int x = -p.radius; x <= p.radius; ++x) {
+            const ivec2 d = ivec2(x, y);
+            const float cost = Cost(pixel, d, last) + MOTION_COST * length(vec2(d));
+            if (cost < best_cost) { best_cost = cost; best = d; }
+        }
+    } else {
+        const ivec2 coarse_last = textureSize(CoarseMotion, 0) - 1;
+        const ivec2 coarse = pixel / 2;
+        const vec2 own_motion = texelFetch(CoarseMotion, clamp(coarse, ivec2(0), coarse_last), 0).rg;
+        const ivec2 own = ivec2(round(own_motion * 2.0));
+        best_cost += PREDICTOR_COST * length(vec2(own));
+        const ivec2 neighbours[6] = ivec2[](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1), ivec2(0, 0));
+        for (int n = 0; n < 6; ++n) {
+            ivec2 predictor = ivec2(0);
+            if (n < 5) {
+                const ivec2 at = clamp(coarse + neighbours[n], ivec2(0), coarse_last);
+                predictor = ivec2(round(texelFetch(CoarseMotion, at, 0).rg * 2.0));
+                if (n > 0 && predictor == own) continue;
+            }
+            for (int y = -p.radius; y <= p.radius; ++y) for (int x = -p.radius; x <= p.radius; ++x) {
+                const ivec2 d = predictor + ivec2(x, y);
+                const float cost = Cost(pixel, d, last) + PREDICTOR_COST * length(vec2(d - own));
+                if (cost < best_cost) { best_cost = cost; best = d; }
+            }
+        }
+    }
+    vec2 motion = vec2(best);
+    if (p.subpixel != 0) {
+        const float left = Cost(pixel, best - ivec2(1, 0), last);
+        const float right = Cost(pixel, best + ivec2(1, 0), last);
+        const float up = Cost(pixel, best - ivec2(0, 1), last);
+        const float down = Cost(pixel, best + ivec2(0, 1), last);
+        const float centre = Cost(pixel, best, last);
+        const float dx = left + right - 2.0 * centre;
+        const float dy = up + down - 2.0 * centre;
+        if (dx > 1e-5) motion.x += clamp(0.5 * (left - right) / dx, -0.5, 0.5);
+        if (dy > 1e-5) motion.y += clamp(0.5 * (up - down) / dy, -0.5, 0.5);
+    }
+    imageStore(OutMotion, pixel, vec4(motion, 0.0, 0.0));
+}

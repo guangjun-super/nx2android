@@ -139,6 +139,7 @@ JNIEXPORT void JNICALL Java_org_nx2a_ExternalActivity_externalSurface(JNIEnv *en
 void dm_focus_set(int st); void dm_audio_suspend(int on); void guest_clock_freeze_for(int reason, int on); void dm_gfx_suspend(int on); void dm_thread_background(int on);
 // ---- settings (the pause menu's), kept in the files folder as KEY=VALUE lines ----
 static char g_root[512];
+static pthread_mutex_t g_settings_mu = PTHREAD_MUTEX_INITIALIZER;   // settings_save from the menu and the LSFG DLL path prompt's worker
 static _Atomic int g_set_overlay = 1, g_set_rumble = 1, g_set_fps;   // the gamepad shown; rumble and tap vibration; the frame rate counter (top left)
 static _Atomic int g_set_touch;   // touch passthrough: every touch is the game's own touch screen and the gamepad is not drawn (the menu's Touch input row, settings.txt touch=)
 static _Atomic int g_set_opacity = 60;   // the gamepad's opacity, percent (OV_OPACITY_MIN..MAX: the menu's Opacity slider)
@@ -148,6 +149,26 @@ static _Atomic int g_set_lan = 1;   // the Multiplayer tab's Local Play (setting
 static _Atomic int g_set_grid;   // the layout editor's Snap to grid
 static _Atomic int g_set_zone;   // the sticks' touch area: 0 their circles, 1 half the screen each (overlay_layout.h dm_overlay_stick_zone)
 static _Atomic int g_set_display;   // Display: how the picture takes the window, OV_FIT (the default), OV_FILL or OV_STRETCH (overlay_layout.h ov_fit, gfx_vk_present.c)
+// Frame generation (gfx_framegen.c): settings.txt framegen=, fg_type=, fg_mult=, fg_target=, fg_flow=. The env.txt DM_FG* names are the
+// initial values (and what the host reads): the app writes the effective values back with setenv when settings.txt changes them.
+static _Atomic int g_set_fg, g_set_fg_type, g_set_fg_mult = 2, g_set_fg_target, g_set_fg_flow = 75;
+static char g_set_fg_dll[512];   // settings.txt fg_dll=: the Lossless.dll path; empty = the host's default (<DM_ROOT>/lossless/Lossless.dll)
+static int g_fg_dll_seen;        // settings.txt had fg_dll= (then it overrides env.txt's DM_FG_DLL, even empty)
+static int fg_env_int(const char *name, int fallback) {
+    const char *e = getenv(name);
+    return e && *e ? atoi(e) : fallback;
+}
+static void fg_set_env(const char *name, int v) {
+    char b[16]; snprintf(b, sizeof b, "%d", v); setenv(name, b, 1);
+}
+static void fg_env_sync_all(void) {
+    fg_set_env("DM_FG", atomic_load(&g_set_fg));
+    fg_set_env("DM_FG_TYPE", atomic_load(&g_set_fg_type));
+    fg_set_env("DM_FG_MULT", atomic_load(&g_set_fg_mult));
+    fg_set_env("DM_FG_TARGET", atomic_load(&g_set_fg_target));
+    fg_set_env("DM_FG_FLOW", atomic_load(&g_set_fg_flow));
+    setenv("DM_FG_DLL", g_set_fg_dll, 1);
+}
 // the menu button in play (issue #397): env.txt's DM_MENU_BUTTON=0 (porter port --no-menu-button) leaves it out, as a control the player hid (dm_overlay_hidden):
 // not drawn and not touchable, on the gamepad and over the pause menu, so its corner of the screen is the game's. Back (the system's back gesture or key) and a
 // controller's Home/Menu key open the menu (handle_event); the layout editor shows it darkened. The external screen's gamepad keeps it (externalOverlay)
@@ -199,13 +220,28 @@ static int fps_opt_press(int item) {   // a menu item of the Counter or Style ta
 // FPS_OPTS_END
 int dm_fps_opts(void) { return atomic_load(&g_fps_opts); }   // gfx_vk_present.c: the counter's options, packed (fpso_*)
 static void settings_load(void) {
-    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[128]; int seen_overlay = 0, seen_touch = 0;
+    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[600]; int seen_overlay = 0, seen_touch = 0;
+    atomic_store(&g_set_fg, fg_env_int("DM_FG", 0) != 0);
+    { int m = fg_env_int("DM_FG_MULT", 2), t = fg_env_int("DM_FG_TARGET", 0), fl = fg_env_int("DM_FG_FLOW", 75);
+      atomic_store(&g_set_fg_mult, m < 2 ? 2 : m > 4 ? 4 : m); atomic_store(&g_set_fg_target, t < 0 ? 0 : t > 240 ? 240 : t);
+      atomic_store(&g_set_fg_flow, fl < 25 ? 25 : fl > 100 ? 100 : fl); }
+    atomic_store(&g_set_fg_type, fg_env_int("DM_FG_TYPE", 0) != 0);
+    { const char *e = getenv("DM_FG_DLL"); snprintf(g_set_fg_dll, sizeof g_set_fg_dll, "%s", e ? e : ""); g_fg_dll_seen = 0; }
     while (f && fgets(line, sizeof line, f)) { int v; if (sscanf(line, "overlay=%d", &v) == 1) { atomic_store(&g_set_overlay, v != 0); seen_overlay = 1; } else if (sscanf(line, "rumble=%d", &v) == 1) atomic_store(&g_set_rumble, v != 0);
         else if (sscanf(line, "touch=%d", &v) == 1) { atomic_store(&g_set_touch, v != 0); seen_touch = 1; }
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
         else if (fps_opt_parse(line)) {}
         else if (sscanf(line, "sr=%d", &v) == 1) atomic_store(&g_set_sr, v != 0);
         else if (sscanf(line, "sharpness=%d", &v) == 1) atomic_store(&g_set_sharp, v < 0 ? 0 : v > 100 ? 100 : v / 25 * 25);
+        else if (sscanf(line, "framegen=%d", &v) == 1) atomic_store(&g_set_fg, v != 0);
+        else if (sscanf(line, "fg_type=%d", &v) == 1) atomic_store(&g_set_fg_type, v != 0);
+        else if (sscanf(line, "fg_mult=%d", &v) == 1) atomic_store(&g_set_fg_mult, v < 2 ? 2 : v > 4 ? 4 : v);
+        else if (sscanf(line, "fg_target=%d", &v) == 1) atomic_store(&g_set_fg_target, v < 0 ? 0 : v > 240 ? 240 : v);
+        else if (sscanf(line, "fg_flow=%d", &v) == 1) atomic_store(&g_set_fg_flow, v < 25 ? 25 : v > 100 ? 100 : v);
+        else if (!strncmp(line, "fg_dll=", 7)) {   // a path, taken whole (spaces included)
+            char *t = line + 7; size_t L = strcspn(t, "\r\n"); if (L >= sizeof g_set_fg_dll) L = sizeof g_set_fg_dll - 1;
+            memcpy(g_set_fg_dll, t, L); g_set_fg_dll[L] = 0; g_fg_dll_seen = 1;
+        }
         else if (sscanf(line, "docked=%d", &v) == 1) { if (!opmode_locked()) setenv("DM_OPMODE", v ? "1" : "0", 1); }   // over env.txt's (unless DM_OPMODE_LOCK): the host reads it once, at its first query
         else if (sscanf(line, "opacity=%d", &v) == 1) atomic_store(&g_set_opacity, v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v);
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
@@ -228,15 +264,20 @@ static void settings_load(void) {
         else if (sscanf(line, "menu_y=%d", &v) == 1 && v >= 0 && v <= 10000) { int m = ctl_named("menu"); for (int l = 0; l < 2 && m >= 0; l++) atomic_store(&g_cust[0][l][m][1], v + 1); }   // the editor
     }
     if (f) fclose(f);
+    fg_env_sync_all();
     // A profile DM_TOUCH turns Touch input on at start, but only when the player has no saved choice: a settings.txt with either key wins.
     if (!seen_touch && !seen_overlay) { const char *e = getenv("DM_TOUCH"); if (e && !strcmp(e, "1")) { atomic_store(&g_set_touch, 1); atomic_store(&g_set_overlay, 0); } }
 }
 static void settings_save(void) {
+    pthread_mutex_lock(&g_settings_mu);
     char p[600], tmp[610]; snprintf(p, sizeof p, "%s/settings.txt", g_root); snprintf(tmp, sizeof tmp, "%s.new", p);
-    FILE *f = fopen(tmp, "w"); if (!f) { LOG("[RED] cannot write %s", tmp); return; }
+    FILE *f = fopen(tmp, "w"); if (!f) { LOG("[RED] cannot write %s", tmp); pthread_mutex_unlock(&g_settings_mu); return; }
     fprintf(f, "overlay=%d\nrumble=%d\ndocked=%d\nfps=%d\nsr=%d\nsharpness=%d\nopacity=%d\ngrid=%d\nstick_zone=%d\n", atomic_load(&g_set_overlay), atomic_load(&g_set_rumble), dm_opmode() != 0,
             atomic_load(&g_set_fps), atomic_load(&g_set_sr), atomic_load(&g_set_sharp), atomic_load(&g_set_opacity), atomic_load(&g_set_grid), atomic_load(&g_set_zone));
     fprintf(f, "display=%d\n", atomic_load(&g_set_display));
+    fprintf(f, "framegen=%d\nfg_type=%d\nfg_mult=%d\nfg_target=%d\nfg_flow=%d\n", atomic_load(&g_set_fg), atomic_load(&g_set_fg_type),
+            atomic_load(&g_set_fg_mult), atomic_load(&g_set_fg_target), atomic_load(&g_set_fg_flow));
+    if (g_fg_dll_seen) fprintf(f, "fg_dll=%s\n", g_set_fg_dll);
     fps_opt_write(f);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
     fprintf(f, "touch=%d\n", atomic_load(&g_set_touch));
@@ -249,6 +290,7 @@ static void settings_save(void) {
         if ((x && y) || z || hid) fprintf(f, "ui=%s,%s,%d,%d,%d,%d\n", LAYOUT_NAMES[l], OV_LAYOUTS[0][i].name, x && y ? x - 1 : -1, x && y ? y - 1 : -1, z ? z : 1000, hid);
     }
     fclose(f); rename(tmp, p);
+    pthread_mutex_unlock(&g_settings_mu);
 }
 void dm_lan_android_start(ANativeActivity *act);   // lan_android.c: the Wi-Fi multicast lock for local play over the LAN (taken when Local Play is first turned on)
 void dm_lan_android_power_save(int on);   // lan_android.c: on, the Wi-Fi lock is released (Android's Wi-Fi power save); off, it is held again
@@ -821,6 +863,10 @@ int dm_ui_zh(void) {
 int dm_overlay_fps(void) { return atomic_load(&g_menu) ? (atomic_load(&g_menu_tab) == 2 || atomic_load(&g_menu_tab) == 3) && !atomic_load(&g_edit) && !atomic_load(&g_sp_on) && !atomic_load(&g_tx_on) : atomic_load(&g_set_fps); }
 int dm_overlay_sr(void) { return atomic_load(&g_set_sr); }   // gfx_vk_present.c: the present pass upscales with SGSR 1.0 when the picture grows
 int dm_overlay_sharp(void) { return atomic_load(&g_set_sharp); }   // its Sharpness, percent
+int dm_overlay_fg(void) { return atomic_load(&g_set_fg); }   // the pause menu's Frame generation row; the host reads DM_FG
+int dm_overlay_fg_type(void) { return atomic_load(&g_set_fg_type); }   // 0 optical flow, 1 LSFG
+int dm_overlay_fg_mult(void) { return atomic_load(&g_set_fg_mult); }   // 2..4
+int dm_overlay_fg_target(void) { return atomic_load(&g_set_fg_target); }   // 0..240 FPS
 static void menu_open(int hi) {
     if (!atomic_load(&g_running) || atomic_exchange(&g_menu, 1)) return;
     atomic_store(&g_menu_hi, hi); atomic_store(&g_menu_scroll, 0); g_menu_ptr = -1;
@@ -861,6 +907,23 @@ static void menu_opacity(int v) {   // the slider: a new value is drawn at once 
 static void menu_display(int v) {   // Display: the next present places the picture so (it is drawn again at once, under the menu)
     v = v < 0 ? 0 : v >= OV_DISPLAY_N ? OV_DISPLAY_N - 1 : v;
     if (atomic_exchange(&g_set_display, v) != v) { atomic_fetch_add(&g_fps_ver, 1); settings_save(); dm_haptics_android_tap(); dm_overlay_redraw(); }   // (the change count draws the panel again)
+}
+// Frame generation: the host reads the DM_FG* env variables, so every change here writes the env value too (the menu's
+// next press repaints through g_fps_ver). The switch, type and multiplier are saved by menu_do; the Target FPS slider is
+// saved when the finger lifts or with each controller step, as Opacity and Sharpness are.
+static void menu_fg(int v) {
+    v = v != 0; if (atomic_exchange(&g_set_fg, v) != v) { fg_set_env("DM_FG", v); atomic_fetch_add(&g_fps_ver, 1); }
+}
+static void menu_fg_type(int v) {
+    v = v != 0; if (atomic_exchange(&g_set_fg_type, v) != v) { fg_set_env("DM_FG_TYPE", v); atomic_fetch_add(&g_fps_ver, 1); }
+}
+static void menu_fg_mult(int v) {
+    v = v < 2 ? 2 : v > 4 ? 4 : v;
+    if (atomic_exchange(&g_set_fg_mult, v) != v) { fg_set_env("DM_FG_MULT", v); atomic_fetch_add(&g_fps_ver, 1); }
+}
+static void menu_fg_target(int v) {
+    v = v < 0 ? 0 : v > 240 ? 240 : v;
+    if (atomic_exchange(&g_set_fg_target, v) != v) { fg_set_env("DM_FG_TARGET", v); atomic_fetch_add(&g_fps_ver, 1); dm_haptics_android_tap(); dm_overlay_redraw(); }
 }
 static void menu_tab(int t) { int n = ov_menu_tabs(); t = (t % n + n) % n; if (atomic_exchange(&g_menu_tab, t) != t) { atomic_store(&g_menu_scroll, 0); dm_haptics_android_tap(); } dm_overlay_redraw(); }
 static void ed_open(void); static void sp_open(void); static void save_export(void);
@@ -909,6 +972,32 @@ static void *lan_name_entry(void *a) {
     dm_lan_set_name(b); settings_save(); lan_refresh(); dm_overlay_redraw();
     return NULL;
 }
+// The LSFG DLL row: ask for the Lossless.dll path (the native overlay keyboard unless the optional Android keyboard bridge is
+// built), store it in settings.txt, and write it to DM_FG_DLL for the host; the chain reads the new path at the next present.
+static void *fg_dll_worker(void *a) {
+    (void)a;
+    if (!atomic_load(&g_menu)) return NULL;
+    char initial[sizeof g_set_fg_dll];
+    pthread_mutex_lock(&g_settings_mu);
+    if (g_fg_dll_seen) snprintf(initial, sizeof initial, "%s", g_set_fg_dll);
+    else { const char *e = getenv("DM_FG_DLL"); snprintf(initial, sizeof initial, "%s", e && *e ? e : ""); }
+    pthread_mutex_unlock(&g_settings_mu);
+    if (!initial[0]) snprintf(initial, sizeof initial, "%s/lossless/Lossless.dll", g_root);
+    char out[sizeof g_set_fg_dll];
+    if (!front_text_input(TR("LSFG DLL", "LSFG DLL"), TR("Path to Lossless.dll with the 32-bit LSFG shaders", "带有 32 位 LSFG 着色器的 Lossless.dll 路径"), "", initial, 255, out, sizeof out)) return NULL;
+    pthread_mutex_lock(&g_settings_mu);
+    snprintf(g_set_fg_dll, sizeof g_set_fg_dll, "%s", out); g_fg_dll_seen = 1;
+    setenv("DM_FG_DLL", g_set_fg_dll, 1);
+    pthread_mutex_unlock(&g_settings_mu);
+    settings_save();
+    LOG("[fg] LSFG DLL set to %s", g_set_fg_dll[0] ? g_set_fg_dll : "(default)");
+    dm_overlay_redraw();
+    return NULL;
+}
+static void fg_dll_choose(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, fg_dll_worker, NULL)) LOG("[RED] [fg] cannot start the DLL path prompt"); else pthread_detach(t);
+}
 static void menu_do(int item) {
     if (item != OVM_EXIT) atomic_store(&g_menu_exit_armed, 0);   // any other row's press takes an armed Exit game back to plain
     if (item == OVM_OVERLAY) { int on = !atomic_load(&g_set_overlay); atomic_store(&g_set_overlay, on); if (on) atomic_store(&g_set_touch, 0); atomic_store(&g_overlay, 1); settings_save(); }   // Show gamepad on leaves touch passthrough: gamepad and Touch input are exclusive
@@ -917,6 +1006,11 @@ static void menu_do(int item) {
     else if (fps_opt_press(item)) settings_save();   // the counter's rows, corner, colour, outline and size
     else if (item == OVM_SR) { atomic_store(&g_set_sr, !atomic_load(&g_set_sr)); settings_save(); }   // the next present draws the frame again through it
     else if (item == OVM_SHARP) return;   // (the slider is dragged, or stepped with left and right, as the opacity's)
+    else if (item == OVM_FG) { menu_fg(!atomic_load(&g_set_fg)); settings_save(); }
+    else if (item == OVM_FG_TYPE) { menu_fg_type(!atomic_load(&g_set_fg_type)); settings_save(); }
+    else if (item == OVM_FG_MULT) { int m = atomic_load(&g_set_fg_mult); menu_fg_mult(m >= 4 ? 2 : m + 1); settings_save(); }
+    else if (item == OVM_FG_TARGET) return;   // (the slider; a press does not change it)
+    else if (item == OVM_FG_DLL) { dm_haptics_android_tap(); fg_dll_choose(); return; }
     else if (item == OVM_MODE && !opmode_locked()) { dm_set_opmode(dm_opmode() ? 0 : 1); settings_save(); }   // the game takes it when it goes on
     else if (item == OVM_PAD) { atomic_store(&g_set_labels, !pad_labels()); settings_save(); }   // at once (pad_labels)
     else if (item == OVM_DISPLAY) { menu_display((atomic_load(&g_set_display) + 1) % OV_DISPLAY_N); return; }   // a press steps Fit, Fill, Stretch and round
@@ -963,10 +1057,11 @@ static void menu_touch(AInputEvent *e, float W, float H) {   // a press on a row
         }
         g_menu_ptr = id; g_menu_row = row;
         g_menu_down_y = y; g_menu_down_scroll = atomic_load(&g_menu_scroll); g_menu_scrolled = 0;
-        g_menu_can_scroll = row > 0 && row < OVM_ROWS - 1 && item != OVM_OPACITY && item != OVM_SHARP && ov_menu_scroll_limit(tab) > 0;
+        g_menu_can_scroll = row > 0 && row < OVM_ROWS - 1 && item != OVM_OPACITY && item != OVM_SHARP && item != OVM_FG_TARGET && ov_menu_scroll_limit(tab) > 0;
         if (item == OVM_TAB) menu_tab(ov_menu_tab_at(x, p));   // a tab opens as the finger touches it
         else if (item == OVM_OPACITY) menu_opacity(ov_menu_track_value(x, p, slot));
         else if (item == OVM_SHARP) menu_sharp(ov_menu_track_pct(x, p, slot));
+        else if (item == OVM_FG_TARGET) menu_fg_target((int)lroundf(ov_menu_track_pct(x, p, slot) * 240 / 100.0f));
         if (row >= 0) { atomic_store(&g_menu_hi, item >= 0 ? row : -1); dm_overlay_redraw(); }
     } else if (act == AMOTION_EVENT_ACTION_MOVE && g_menu_ptr >= 0 && g_menu_row >= 0) {   // the slider follows the finger; another row's highlight follows it off the row and back
         for (size_t k = 0; k < AMotionEvent_getPointerCount(e); k++) if ((AMotionEvent_getPointerId(e, k) & 31) == g_menu_ptr) {
@@ -975,6 +1070,7 @@ static void menu_touch(AInputEvent *e, float W, float H) {   // a press on a row
             float down_slot = ov_menu_scroll_slot(tab, offset, g_menu_row);
             if (down_item == OVM_OPACITY) { menu_opacity(ov_menu_track_value(kx, p, down_slot)); continue; }
             if (down_item == OVM_SHARP) { menu_sharp(ov_menu_track_pct(kx, p, down_slot)); continue; }
+            if (down_item == OVM_FG_TARGET) { menu_fg_target((int)lroundf(ov_menu_track_pct(kx, p, down_slot) * 240 / 100.0f)); continue; }
             if (g_menu_can_scroll && (g_menu_scrolled || fabsf(ky - g_menu_down_y) > vr[3] * 0.18f)) {
                 if (!g_menu_scrolled) g_menu_down_y -= copysignf(vr[3] * 0.18f, g_menu_down_y - ky);   // no jump when the gesture first clears touch slop
                 int value = ov_menu_scroll_drag(tab, g_menu_down_scroll, (g_menu_down_y - ky) / vr[3]);
@@ -988,7 +1084,8 @@ static void menu_touch(AInputEvent *e, float W, float H) {   // a press on a row
     } else if ((act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_POINTER_UP) && id == g_menu_ptr) {
         int down = g_menu_row; g_menu_ptr = -1; atomic_store(&g_menu_hi, -1);
         if (g_menu_scrolled) { atomic_store(&g_menu_scroll, ov_menu_scroll_drag(tab, g_menu_down_scroll, (g_menu_down_y - y) / vr[3])); dm_overlay_redraw(); return; }   // no snapping or activation on release
-        if (down >= 0 && (ov_menu_item(tab, down) == OVM_OPACITY || ov_menu_item(tab, down) == OVM_SHARP)) { settings_save(); dm_overlay_redraw(); }
+        if (down >= 0 && (ov_menu_item(tab, down) == OVM_OPACITY || ov_menu_item(tab, down) == OVM_SHARP ||
+                          ov_menu_item(tab, down) == OVM_FG_TARGET)) { settings_save(); dm_overlay_redraw(); }
         else if (row == down && item == OVM_RESUME) {   // the bottom row: Exit game on its left half, Resume on its right — split at the same midline the draw centres its labels on
             float rr[4]; ov_menu_scroll_rowrect(p, tab, offset, row, rr);
             menu_do(x < rr[0] + rr[2] / 2 ? OVM_EXIT : OVM_RESUME);
@@ -1014,6 +1111,10 @@ static void menu_key(uint64_t bit) {   // a controller key pressed while the men
         atomic_store(&g_menu_hi, hi); atomic_store(&g_menu_scroll, (int)lroundf(ov_menu_scroll_reveal(tab, ov_menu_scroll_rows(atomic_load(&g_menu_scroll)), hi) * OVM_SCROLL_UNITS)); dm_overlay_redraw();
     } else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_OPACITY) { menu_opacity(atomic_load(&g_set_opacity) + (bit == DM_BTN_LEFT ? -5 : 5)); settings_save(); }
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_SHARP) { menu_sharp(atomic_load(&g_set_sharp) + (bit == DM_BTN_LEFT ? -25 : 25)); settings_save(); }
+    else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_FG_TARGET) { menu_fg_target(atomic_load(&g_set_fg_target) + (bit == DM_BTN_LEFT ? -5 : 5)); settings_save(); }
+    else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_FG_TYPE) { menu_fg_type(!atomic_load(&g_set_fg_type)); dm_haptics_android_tap(); dm_overlay_redraw(); settings_save(); }
+    else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_FG_MULT) { int m = atomic_load(&g_set_fg_mult) + (bit == DM_BTN_LEFT ? -1 : 1); menu_fg_mult(m < 2 ? 4 : m > 4 ? 2 : m); dm_haptics_android_tap(); dm_overlay_redraw(); settings_save(); }
+    else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_FG) { menu_fg(!atomic_load(&g_set_fg)); dm_haptics_android_tap(); dm_overlay_redraw(); settings_save(); }
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_DISPLAY) menu_display(atomic_load(&g_set_display) + (bit == DM_BTN_LEFT ? -1 : 1));
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_TAB) menu_tab(tab + (bit == DM_BTN_LEFT ? -1 : 1));
     else if (bit == DM_BTN_L || bit == DM_BTN_ZL || bit == DM_BTN_R || bit == DM_BTN_ZR) {
