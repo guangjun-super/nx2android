@@ -48,6 +48,9 @@ int main(void) {
     assert(ov_layout_for_size(2400, 1080) == 1);
     assert(ov_layout_for_size(1920, 1080) == 0);
     assert(ov_layout_for_size(0, 0) == 0);
+    // The on-screen keyboard can type an absolute folder path (Shift + / is apostrophe).
+    int slash = -1; for (int i = 0; i < 40; i++) if (ov_kb_char(i, 0) == '/') slash = i;
+    assert(slash >= 0 && ov_kb_char(slash, 1) == '\'');
     const ov_ctl *phone_layout = OV_LAYOUTS[1];
     int ia = -1, ix = -1, ib = -1, iy = -1;
     for (int i = 0; i < OV_N; i++) {
@@ -102,7 +105,7 @@ int main(void) {
     // Thirteen logical rows a tab (five visible, scrolling; the Multiplayer tab fills them): Gamepad has Touch input and Menu button after Show gamepad, Stick area after
     // Edit layout, and Audio output (when available) in its ninth row, the rest of its rows empty
     assert(ov_menu_item(0, OVM_ROWS - 1) == OVM_RESUME);
-    assert(ov_menu_item(1, 1) == OVM_FPS && ov_menu_item(1, 2) == OVM_SR && ov_menu_item(1, 3) == OVM_SHARP && ov_menu_item(1, 4) == OVM_DISPLAY && ov_menu_item(1, 7) == OVM_IMPORT && ov_menu_item(1, 8) == -1 && ov_menu_item(1, 9) == -1 && ov_menu_item(1, OVM_ROWS - 2) == -1);
+    assert(ov_menu_item(1, 1) == OVM_FPS && ov_menu_item(1, 2) == OVM_SR && ov_menu_item(1, 3) == OVM_SHARP && ov_menu_item(1, 4) == OVM_DISPLAY && ov_menu_item(1, 7) == OVM_IMPORT && ov_menu_item(1, 8) == -1 && ov_menu_item(1, 9) == OVM_CLOUD && ov_menu_item(1, OVM_ROWS - 2) == -1);
     assert(ov_menu_item(0, 1) == OVM_OVERLAY && ov_menu_item(0, 2) == OVM_TOUCH && ov_menu_item(0, 3) == OVM_MENU_BTN && ov_menu_item(0, 4) == OVM_OPACITY && ov_menu_item(0, 5) == OVM_EDIT && ov_menu_item(0, 6) == OVM_ZONE && ov_menu_item(0, 7) == OVM_RUMBLE);
     menu_btn_available = 0;
     assert(ov_menu_item(0, 3) == -1);
@@ -110,7 +113,7 @@ int main(void) {
     // a profile that pins the operation mode (DM_OPMODE_LOCK): the Game tab has no Mode row
     assert(ov_menu_item(1, 5) == OVM_MODE);
     mode_available = 0;
-    assert(ov_menu_item(1, 5) == -1 && ov_menu_body_count(1) == 6);
+    assert(ov_menu_item(1, 5) == -1 && ov_menu_body_count(1) == 7);
     mode_available = 1;
     audio_available = 0;
     assert(ov_menu_item(0, 9) == -1);
@@ -126,7 +129,7 @@ int main(void) {
     assert(!strcmp(TR("Resume", "继续游戏"), "继续游戏"));
     ui_zh = 0;
     extra_available = 1;
-    assert(ov_menu_item(1, 8) == OVM_EXTERNAL_SIZE && OVM_VIEW_ROWS == 7);
+    assert(ov_menu_item(1, 8) == OVM_EXTERNAL_SIZE && ov_menu_item(1, 9) == OVM_CLOUD && OVM_VIEW_ROWS == 7);
     float panel[4], hit[4]; ov_menu_rect(1280, 720, panel);
     int offset = ov_menu_scroll_limit(1);
     assert(ov_menu_scroll_rowrect(panel, 1, offset, 8, hit));

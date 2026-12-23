@@ -264,7 +264,7 @@ static inline int fpso_scale(int base, int size) { return size == FPSO_SMALL ? (
 enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_SHARP, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_PAD, OVM_MENU_BTN, OVM_AUDIO, OVM_TOUCH,
        OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, OVM_ZONE, OVM_EXTERNAL_SIZE, OVM_DISPLAY,
        OVM_LAN_ON, OVM_LAN_IP, OVM_LAN_NAME, OVM_LAN_ROOM, OVM_LAN_LIST, OVM_LAN_P0, OVM_LAN_P1, OVM_LAN_P2, OVM_LAN_P3, OVM_LAN_P4, OVM_LAN_P5, OVM_LAN_P6, OVM_LAN_P7, OVM_LAN_PS,
-       OVM_RESUME, OVM_EXIT, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
+       OVM_CLOUD, OVM_RESUME, OVM_EXIT, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
             // OVM_ZONE: the sticks' touch area, their circles or half the screen each (dm_overlay_stick_zone); OVM_DISPLAY: Fit, Fill or Stretch (ov_fit above);
             // OVM_EXIT: the bottom row's Exit game half — the row keeps OVM_RESUME as its item, the draw and menu_touch split it at one midline
             // OVM_ROW_*: the counter's rows on or off; OVM_POS .. OVM_SIZE: its corner, colour, outline and size, one value on with each press (fpso_step below);
@@ -272,7 +272,8 @@ enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_SHAR
             // OVM_SR: Super resolution (the present pass upscales the game's picture into a larger window); OVM_SHARP: its Sharpness slider (0 to 100 percent by 25);
             // OVM_PAD: a controller's face buttons by their position or by their label (front_android.c pad_labels);
             // OVM_TOUCH: every touch is the game's own touch screen and the gamepad is not drawn (front_android.c g_set_touch, settings.txt touch=);
-            // OVM_MENU_BTN: the on-screen menu button shown or auto-hidden in play (front_android.c dm_menu_btn_autohide)
+            // OVM_MENU_BTN: the on-screen menu button shown or auto-hidden in play (front_android.c dm_menu_btn_autohide);
+            // OVM_CLOUD: the player's cloud save folder (settings.txt cloud_folder=; front_android.c opens the text entry)
             // OVM_LAN_*: the Multiplayer tab (local play over the LAN, hle_ldn.c): Local Play, a switch off by default that creates a room when turned on; this
             // device's address; the user name the other players see (a tap types a new one); the room joined; then the players in the room, one row each, in a
             // box under its title, with a Kick button for the host (dm_menu_lan_text, dm_menu_lan_available); OVM_LAN_PS: Wi-Fi power save, a switch off by default
@@ -281,7 +282,7 @@ enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_SHAR
 #define OVM_PER_TAB 14   // (a tab's logical row capacity, at most 30: the highlighted row + 1 fits dm_menu_state's 5 bits; the panel keeps OVM_VISIBLE body rows and scrolls)
 static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {
     {OVM_OVERLAY, OVM_TOUCH, OVM_MENU_BTN, OVM_OPACITY, OVM_EDIT, OVM_ZONE, OVM_RUMBLE, OVM_PAD, OVM_AUDIO, -1, -1, -1, -1, -1},
-    {OVM_FPS, OVM_SR, OVM_SHARP, OVM_DISPLAY, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_EXTERNAL_SIZE, -1, -1, -1, -1, -1, -1},
+    {OVM_FPS, OVM_SR, OVM_SHARP, OVM_DISPLAY, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_EXTERNAL_SIZE, OVM_CLOUD, -1, -1, -1, -1, -1},
     {OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, -1, -1, -1, -1, -1, -1, -1, -1, -1},
     {OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1},
     {OVM_LAN_ON, OVM_LAN_PS, OVM_LAN_IP, OVM_LAN_NAME, OVM_LAN_ROOM, OVM_LAN_LIST, OVM_LAN_P0, OVM_LAN_P1, OVM_LAN_P2, OVM_LAN_P3, OVM_LAN_P4, OVM_LAN_P5, OVM_LAN_P6, OVM_LAN_P7}};
@@ -465,7 +466,7 @@ float dm_menu_btn_fade(int64_t now);             // front_android.c: 0..1 visibi
 // Four rows of ten character keys and a row of four wide ones; p is the panel's rectangle (x, y, width, height: the window's for touches, the raster's for drawing).
 // The panel: the title (its top 13%), the text field (to 28%), the keys (to 90%), the key hints
 #define OVK_N 44
-static const char *const OVK_ROWS[4] = {"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-._"};
+static const char *const OVK_ROWS[4] = {"1234567890", "qwertyuiop", "asdfghjkl/", "zxcvbnm-._"};   // / for a save folder path; Shift + / is apostrophe
 enum { OVK_SHIFT = 40, OVK_SPACE, OVK_DEL, OVK_OK };
 static inline void ov_kb_key(int i, const float p[4], float r[4]) {   // key i's rectangle, a small gap inside its cell
     float pad = p[2] * 0.03f, w = p[2] - 2 * pad, top = p[1] + p[3] * 0.30f, kh = p[3] * 0.60f / 5;
@@ -479,7 +480,8 @@ static inline int ov_kb_at(float x, float y, const float p[4]) {   // the key un
 }
 static inline int ov_kb_char(int i, int shift) {   // a character key's character (0 for the wide keys)
     if (i < 0 || i >= 40) return 0;
-    int c = OVK_ROWS[i / 10][i % 10]; return shift && c >= 'a' && c <= 'z' ? c - 32 : c;
+    int c = OVK_ROWS[i / 10][i % 10]; if (shift && c >= 'a' && c <= 'z') return c - 32;
+    return shift && c == '/' ? '\'' : c;
 }
 static inline int ov_kb_move(int i, int dx, int dy) {   // the d-pad's move from key i (rows wrap; the wide row maps to the columns above it)
     if (i < 0) return 0;

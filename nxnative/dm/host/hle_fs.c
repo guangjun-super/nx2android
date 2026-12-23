@@ -31,6 +31,17 @@ enum { DIRMODE_DIR = 1, DIRMODE_FILE = 2 };
 typedef struct { char name[0x301]; uint8_t pad0[3]; int8_t type; uint8_t pad1[3]; int64_t size; } DirectoryEntry;
 _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 
+// The cloud save sender (dm/host/save_sync.c) is woken after a Commit. The Android host links its strong definitions; the
+// Mac host and the host tests, which do not link save_sync.c, get no-op stubs (they never turn cloud saves on).
+#if defined(__ANDROID__)
+extern void save_sync_committed(void);
+extern int ss_snapshot_committed_unlocked(const char *save, const char *snap);
+extern void ss_discard_snapshot(const char *snap);
+#else
+__attribute__((weak)) void save_sync_committed(void) {}
+__attribute__((weak)) int ss_snapshot_committed_unlocked(const char *save, const char *snap) { (void)save; (void)snap; errno = ENOSYS; return -1; }
+__attribute__((weak)) void ss_discard_snapshot(const char *snap) { (void)snap; }
+#endif
 #define MAX_MOUNT 512   // Monster Hunter Rise mounts every add-on content it owns (aoc0 … : 252 licences in the folder) right after the first-boot settings: 16 ended in "mount table full"
 // Save transactions (HLE audit items 1–3): on the real device a save can be rolled back as a whole before commit, and after a crash / kill a remount sees only the version from the last Commit.
 // Host: at mount, the committed directory commit (= $DM_SAVE) is clonefile'd as a whole tree into the working directory <commit>.work (APFS copy-on-write, nearly zero cost), and the mount points at the working directory,
@@ -641,6 +652,24 @@ HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save dat
 HLE_FORCE("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
+// The cloud sender's copy of a committed save (save_sync.c): Commit holds both locks for its clone and swap, so clipping both committed folders
+// under the same lock acquisition gives the sender one consistent snapshot. The functions are weak so host tests without save_sync.c still link.
+int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    int r, e;
+    {
+        PATH_LOCK(); pthread_mutex_lock(&g_lock);
+        r = ss_snapshot_committed_unlocked(save, snap);
+        e = r ? errno : 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (r) {
+        errno = e;
+        ss_discard_snapshot(snap);
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
 // Both Commit overloads share this transaction engine. Caller holds the path
 // and mount locks; front-end failure notification is delivered after unlocking.
 static Result commit_mount_locked(int i, int *notify_error) {
@@ -685,6 +714,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
 #endif
         LOG("save commit #%d: %s %s into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, how, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
+        save_sync_committed();   // wakes the cloud sender: it snapshots the committed save once the game is quiet
     }
     return r;
 }

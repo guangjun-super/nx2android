@@ -15,6 +15,7 @@
 #include "stick_axis.h"
 #include "pixel_font.h"
 #include "saves_android.h"
+#include "save_sync.h"
 #include <math.h>
 #include <time.h>
 #include <android/asset_manager.h>
@@ -139,6 +140,9 @@ JNIEXPORT void JNICALL Java_org_nx2a_ExternalActivity_externalSurface(JNIEnv *en
 void dm_focus_set(int st); void dm_audio_suspend(int on); void guest_clock_freeze_for(int reason, int on); void dm_gfx_suspend(int on); void dm_thread_background(int on);
 // ---- settings (the pause menu's), kept in the files folder as KEY=VALUE lines ----
 static char g_root[512];
+static char g_cloud_folder[512];   // settings.txt cloud_folder=: the folder a third-party sync app keeps in step; empty = off when seen
+static int g_cloud_folder_seen;
+static pthread_mutex_t g_settings_mu = PTHREAD_MUTEX_INITIALIZER;   // settings_save from the UI and the cloud-folder prompt's worker
 static _Atomic int g_set_overlay = 1, g_set_rumble = 1, g_set_fps;   // the gamepad shown; rumble and tap vibration; the frame rate counter (top left)
 static _Atomic int g_set_touch;   // touch passthrough: every touch is the game's own touch screen and the gamepad is not drawn (the menu's Touch input row, settings.txt touch=)
 static _Atomic int g_set_opacity = 60;   // the gamepad's opacity, percent (OV_OPACITY_MIN..MAX: the menu's Opacity slider)
@@ -199,7 +203,7 @@ static int fps_opt_press(int item) {   // a menu item of the Counter or Style ta
 // FPS_OPTS_END
 int dm_fps_opts(void) { return atomic_load(&g_fps_opts); }   // gfx_vk_present.c: the counter's options, packed (fpso_*)
 static void settings_load(void) {
-    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[128]; int seen_overlay = 0, seen_touch = 0;
+    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[600]; int seen_overlay = 0, seen_touch = 0;
     while (f && fgets(line, sizeof line, f)) { int v; if (sscanf(line, "overlay=%d", &v) == 1) { atomic_store(&g_set_overlay, v != 0); seen_overlay = 1; } else if (sscanf(line, "rumble=%d", &v) == 1) atomic_store(&g_set_rumble, v != 0);
         else if (sscanf(line, "touch=%d", &v) == 1) { atomic_store(&g_set_touch, v != 0); seen_touch = 1; }
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
@@ -211,6 +215,10 @@ static void settings_load(void) {
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
         else if (sscanf(line, "stick_zone=%d", &v) == 1) atomic_store(&g_set_zone, v != 0);
         else if (sscanf(line, "display=%d", &v) == 1) atomic_store(&g_set_display, v >= 0 && v < OV_DISPLAY_N ? v : OV_FIT);
+        else if (!strncmp(line, "cloud_folder=", 13)) {   // the cloud save folder (the player's Cloud folder row); overrides env.txt's DM_SAVE_SYNC
+            char *t = line + 13; size_t L = strcspn(t, "\r\n"); if (L >= sizeof g_cloud_folder) L = sizeof g_cloud_folder - 1;
+            memcpy(g_cloud_folder, t, L); g_cloud_folder[L] = 0; g_cloud_folder_seen = 1;
+        }
         else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, v != 0);
         else if (sscanf(line, "menu_autohide=%d", &v) == 1) atomic_store(&g_set_menu_autohide, v != 0);
         else if (sscanf(line, "lan=%d", &v) == 1) atomic_store(&g_set_lan, v != 0);
@@ -228,15 +236,18 @@ static void settings_load(void) {
         else if (sscanf(line, "menu_y=%d", &v) == 1 && v >= 0 && v <= 10000) { int m = ctl_named("menu"); for (int l = 0; l < 2 && m >= 0; l++) atomic_store(&g_cust[0][l][m][1], v + 1); }   // the editor
     }
     if (f) fclose(f);
+    if (g_cloud_folder_seen) setenv("DM_SAVE_SYNC", g_cloud_folder, 1);   // an empty stored value is off, even over env.txt's row
     // A profile DM_TOUCH turns Touch input on at start, but only when the player has no saved choice: a settings.txt with either key wins.
     if (!seen_touch && !seen_overlay) { const char *e = getenv("DM_TOUCH"); if (e && !strcmp(e, "1")) { atomic_store(&g_set_touch, 1); atomic_store(&g_set_overlay, 0); } }
 }
 static void settings_save(void) {
+    pthread_mutex_lock(&g_settings_mu);
     char p[600], tmp[610]; snprintf(p, sizeof p, "%s/settings.txt", g_root); snprintf(tmp, sizeof tmp, "%s.new", p);
-    FILE *f = fopen(tmp, "w"); if (!f) { LOG("[RED] cannot write %s", tmp); return; }
+    FILE *f = fopen(tmp, "w"); if (!f) { LOG("[RED] cannot write %s", tmp); pthread_mutex_unlock(&g_settings_mu); return; }
     fprintf(f, "overlay=%d\nrumble=%d\ndocked=%d\nfps=%d\nsr=%d\nsharpness=%d\nopacity=%d\ngrid=%d\nstick_zone=%d\n", atomic_load(&g_set_overlay), atomic_load(&g_set_rumble), dm_opmode() != 0,
             atomic_load(&g_set_fps), atomic_load(&g_set_sr), atomic_load(&g_set_sharp), atomic_load(&g_set_opacity), atomic_load(&g_set_grid), atomic_load(&g_set_zone));
     fprintf(f, "display=%d\n", atomic_load(&g_set_display));
+    if (g_cloud_folder_seen) fprintf(f, "cloud_folder=%s\n", g_cloud_folder);
     fps_opt_write(f);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
     fprintf(f, "touch=%d\n", atomic_load(&g_set_touch));
@@ -249,6 +260,7 @@ static void settings_save(void) {
         if ((x && y) || z || hid) fprintf(f, "ui=%s,%s,%d,%d,%d,%d\n", LAYOUT_NAMES[l], OV_LAYOUTS[0][i].name, x && y ? x - 1 : -1, x && y ? y - 1 : -1, z ? z : 1000, hid);
     }
     fclose(f); rename(tmp, p);
+    pthread_mutex_unlock(&g_settings_mu);
 }
 void dm_lan_android_start(ANativeActivity *act);   // lan_android.c: the Wi-Fi multicast lock for local play over the LAN (taken when Local Play is first turned on)
 void dm_lan_android_power_save(int on);   // lan_android.c: on, the Wi-Fi lock is released (Android's Wi-Fi power save); off, it is held again
@@ -281,8 +293,26 @@ static void go_background(void) { if (!atomic_load(&g_running) || atomic_exchang
     hold_sync(); dm_gfx_suspend(1); shake_sensor(0); dm_thread_background(1); }   // (the game's threads nap from here: Android ends a cached app that uses over 2% of a core)
 static void go_foreground(void) { if (!atomic_load(&g_running) || !atomic_exchange(&g_bg, 0)) return; dm_thread_background(0); dm_gfx_suspend(0); hold_sync(); dm_focus_set(2); shake_sensor(1); }
 void dm_perf_gpu_release(void);   // perf_android.c: the GPU's clock control back to its governor (DM_GPU_TURBO)
+// The cloud save sender runs on its own thread. Android may kill a backgrounded process with no further callback, so leaving the app is the
+// last reliable moment to send what the game committed: save_sync_flush waits at most this long for the DMSYNC1 upload.
+static void *save_flush_thread(void *a) { (void)a; save_sync_flush(8000); return NULL; }
+static void cloud_saves_flush_now(void) { pthread_t t; if (!pthread_create(&t, NULL, save_flush_thread, NULL)) pthread_detach(t); }
+// The cloud save folder is a directory another app syncs (FolderSync, Nextcloud and the like), as NX2Apple's non-iCloud cloud saves.
+// Before the host mounts its save: recover an interrupted pull, compare the local and cloud saves, and bring in or queue the save the engine
+// decides on (DM_SAVE_SYNC, DM_SAVE_SYNC_CHOICE). With sync off and no interrupted pull there is nothing to do.
+static int cloud_saves_start(void) {
+    const char *save = getenv("DM_SAVE"); if (!save || !*save) return 1;
+    const char *sync = getenv("DM_SAVE_SYNC");
+    char pull[1200]; snprintf(pull, sizeof pull, "%s.pull", save);
+    if (!(sync && *sync && strcmp(sync, "0")) && access(pull, F_OK)) return 1;
+    int r = save_sync_mount(save, DM_GAME_ID);
+    if (!r) return 1;
+    LOG("[RED] cloud saves: this game's save could not be prepared%s: the game is not started (the cloud save lines above say why)",
+        r == SS_LOCK_BUSY ? " (the save store is in use by another process)" : " (an interrupted cloud pull could not be put back)");
+    return 0;
+}
 // The clock control goes back after go_background: its dm_gfx_suspend waits for the presents in progress, and one of them could otherwise set the GPU's power control again
-static void on_pause(ANativeActivity *a) { (void)a; go_background(); dm_perf_gpu_release(); dm_lan_android_background(1); }
+static void on_pause(ANativeActivity *a) { (void)a; go_background(); dm_perf_gpu_release(); cloud_saves_flush_now(); dm_lan_android_background(1); }
 // Back in front, the game is out of focus until the window has the input focus again (Android sends it after onResume): without this it stayed OutOfFocus for good,
 // and Blasphemous 2's Unity, which asks for focus notifications, kept its title paused and ignored every press after a trip to another app. A window losing focus while in
 // front (a system dialog, the notification shade) is OutOfFocus as on the Switch's HOME overlay
@@ -357,7 +387,7 @@ static void activity_game_mode(ANativeActivity *a) {
     dm_perf_game_mode(mode);   // absent service / older Android keeps the standard policy
 }
 static void on_resume(ANativeActivity *a) { if (g_quit) { act_finish(a); return; } immersive(a); activity_game_mode(a); go_foreground(); dm_lan_android_background(0); }
-static void on_destroy(ANativeActivity *a) { (void)a; dm_perf_gpu_release(); _exit(0); }   // one game per process
+static void on_destroy(ANativeActivity *a) { (void)a; save_sync_flush(2000); dm_perf_gpu_release(); _exit(0); }   // one game per process
 
 // ---- input ----
 static AInputQueue *g_queue; static ALooper *g_ilooper;
@@ -864,6 +894,7 @@ static void menu_display(int v) {   // Display: the next present places the pict
 }
 static void menu_tab(int t) { int n = ov_menu_tabs(); t = (t % n + n) % n; if (atomic_exchange(&g_menu_tab, t) != t) { atomic_store(&g_menu_scroll, 0); dm_haptics_android_tap(); } dm_overlay_redraw(); }
 static void ed_open(void); static void sp_open(void); static void save_export(void);
+static void cloud_folder_choose(void);
 static void menu_java(jmethodID method, const char *name) {
     if (!g_act || !g_act->vm || !g_act->clazz || !method) return;
     JNIEnv *e = NULL; int attached = 0;
@@ -909,6 +940,29 @@ static void *lan_name_entry(void *a) {
     dm_lan_set_name(b); settings_save(); lan_refresh(); dm_overlay_redraw();
     return NULL;
 }
+// The Cloud folder row: ask for the folder another app syncs (the app only reads/writes it; the app never syncs by itself), store it in
+// settings.txt, and use it at the next start. The text entry is the native overlay keyboard unless the optional Android keyboard bridge is built.
+static void *cloud_folder_worker(void *a) {
+    (void)a;
+    if (!atomic_load(&g_menu)) return NULL;
+    char current[sizeof g_cloud_folder], initial[sizeof g_cloud_folder];
+    if (g_cloud_folder_seen) snprintf(current, sizeof current, "%s", g_cloud_folder);
+    else { const char *e = getenv("DM_SAVE_SYNC"); snprintf(current, sizeof current, "%s", e && *e && strcmp(e, "0") && strcmp(e, "icloud") ? e : ""); }
+    snprintf(initial, sizeof initial, "%s", current[0] ? current : "/sdcard/Documents/NX2A-Saves");
+    char out[sizeof g_cloud_folder];
+    if (!front_text_input(TR("Cloud folder (next start)", "云存档文件夹（下次启动生效）"), TR("A folder another app syncs; the app only reads and writes it", "由其他 App 同步的文件夹；本 App 只读写它"), "", initial, 255, out, sizeof out)) return NULL;
+    pthread_mutex_lock(&g_settings_mu);
+    snprintf(g_cloud_folder, sizeof g_cloud_folder, "%s", out); g_cloud_folder_seen = 1;
+    pthread_mutex_unlock(&g_settings_mu);
+    settings_save();
+    LOG("[cloud] save folder set to %s; it is used at the next start", g_cloud_folder[0] ? g_cloud_folder : "(off)");
+    dm_overlay_redraw();
+    return NULL;
+}
+static void cloud_folder_choose(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, cloud_folder_worker, NULL)) LOG("[RED] [cloud] cannot start the folder prompt"); else pthread_detach(t);
+}
 static void menu_do(int item) {
     if (item != OVM_EXIT) atomic_store(&g_menu_exit_armed, 0);   // any other row's press takes an armed Exit game back to plain
     if (item == OVM_OVERLAY) { int on = !atomic_load(&g_set_overlay); atomic_store(&g_set_overlay, on); if (on) atomic_store(&g_set_touch, 0); atomic_store(&g_overlay, 1); settings_save(); }   // Show gamepad on leaves touch passthrough: gamepad and Touch input are exclusive
@@ -931,6 +985,7 @@ static void menu_do(int item) {
     else if (item == OVM_IMPORT) { dm_haptics_android_tap(); sp_open(); return; }
     else if (item == OVM_AUDIO) { menu_java(g_audio_menu_method, "audio output"); }
     else if (item == OVM_EXTERNAL_SIZE) { menu_java(g_external_size_menu_method, "external resolution"); }
+    else if (item == OVM_CLOUD) { dm_haptics_android_tap(); cloud_folder_choose(); return; }
     else if (item == OVM_EXIT) {   // two presses: the first arms ("Exit game?"), the second ends the game (menu_exit)
         if (atomic_exchange(&g_menu_exit_armed, 1)) menu_exit();
         dm_haptics_android_tap(); dm_overlay_redraw(); return;
@@ -1276,7 +1331,7 @@ static void tx_press(int i) {   // an on-screen key
     if (i == OVK_SHIFT) g_tx.shift = !g_tx.shift;
     else if (i == OVK_SPACE) tx_add(' ');
     else if (i == OVK_DEL) { g_tx.n = (int)pf_chop(g_tx.text, (size_t)g_tx.n); }
-    else tx_add(ov_kb_char(i, g_tx.shift));
+    else { int c = ov_kb_char(i, g_tx.shift); tx_add(c); if (c) g_tx.shift = 0; }   // a shifted punctuation key (apostrophe) or a capital ends shift
     pthread_mutex_unlock(&g_tx_mu);
     dm_haptics_android_tap(); tx_changed();
 }
@@ -1748,6 +1803,7 @@ static void *host_thread(void *a) {
     LOG("host returned %d", rc);
     { void hlecount_flush(void); hlecount_flush(); }   // DM_HLECOUNT: nnMain's normal return also leaves by _exit, which does not run atexit
     dm_perf_gpu_release();   // the game ended itself: the device-wide KGSL property outlives the process (perf_android.c)
+    save_sync_flush(3000);
     _exit(rc);
 }
 static void env_file(const char *path) {   // KEY=VALUE per line (# comments): switches without rebuilding, as the iOS app's Documents/env.txt
@@ -1909,7 +1965,9 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     // the save manager's requests (saves_android.c), before the host mounts the save: an import chosen in the menu or pushed by porter, an export porter asks for
     if (dm_saves_start(g_root)) { LOG("[saves] the request asked the app to end: the game is not started"); g_quit = 1; return; }
     if (!romfs_readable(act, sdk)) { g_quit = 1; return; }   // after the save manager's requests, which need no RomFS
-    settings_load(); dm_haptics_android_start(act, atomic_load(&g_set_rumble));
+    settings_load();   // before cloud_saves_start: settings.txt's cloud_folder overrides env.txt's DM_SAVE_SYNC
+    if (!cloud_saves_start()) { g_quit = 1; return; }
+    dm_haptics_android_start(act, atomic_load(&g_set_rumble));
     if (g_lan_name[0]) dm_lan_set_name(g_lan_name);   // the User Name the player typed in an earlier run: the name other players see
     dm_lan_android_power_save(atomic_load(&g_set_lan_ps));   // (before the Wi-Fi lock is first taken)
     if (atomic_load(&g_set_lan) && dm_lan_on()) { dm_lan_android_start(act); dm_lan_hold(0); }   // a DM_LAN=1 game: Local Play on from the start, as on main, unless the player turned it off in an earlier run (lan=0) (the Wi-Fi lock, and no hold)
