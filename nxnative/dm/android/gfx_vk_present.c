@@ -452,6 +452,7 @@ static const char *ovm_label(int it) {
     case OVM_IMPORT: return TR("Import save", "导入存档");
     case OVM_PAD: return TR("Face buttons", "按键布局");
     case OVM_EXTERNAL_SIZE: return TR("External resolution", "外屏分辨率");
+    case OVM_CLOUD: return TR("Cloud folder", "云存档文件夹");
     case OVM_MENU_BTN: return TR("Menu button", "菜单键");
     case OVM_AUDIO: return TR("Audio output", "音频输出");
     case OVM_ZONE: return TR("Stick area", "摇杆区域");
@@ -484,6 +485,7 @@ static const char *ovm_button(int it) {
     case OVM_IMPORT: return TR("Import", "导入");
     case OVM_EXTERNAL_SIZE:
     case OVM_AUDIO: return TR("Select", "选择");
+    case OVM_CLOUD: return TR("Set", "设置");
     default: return NULL;
     }
 }

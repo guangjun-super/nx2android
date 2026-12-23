@@ -134,6 +134,14 @@ The game's pause menu (Game tab) has **Export save** and **Import save**: an exp
 
 An import replaces the save the game has; the app exports that one first on the device (a folder ending `-before-import`). Uninstalling the app deletes its saves and its exports: copy them to the PC first.
 
+**Cloud saves with NX2Apple.** In the pause menu's **Game** tab, the **Cloud folder** row opens a path field for the folder another app syncs; the choice is kept in `settings.txt` in the app's files folder and used at the next start (an empty field turns cloud saves off). Without a choice there, a `DM_SAVE_SYNC` row in `env.txt` (`Android/data/<package>/files/env.txt`, beside `mods/`) sets the folder, for example:
+
+```
+DM_SAVE_SYNC=/sdcard/Documents/NX2A-Saves
+```
+
+A folder-sync app (FolderSync, Nextcloud, OneDrive and the like) keeps that folder in step with the cloud folder NX2Apple uses. The app writes and reads NX2Apple's `<folder>/<TITLE_ID>/save.dmsync` (User 1 and the shared device save) before the game starts and after saves. A folder outside the app's own storage needs the game's All files access (the same switch an external RomFS needs), because Android hides another app's files from it otherwise. When both the device and the cloud changed since the last sync, the newer save is used and the other is kept in `<save>-backups` beside the app's save. NX2Apple users 2-8 use other `save_user<N>.dmsync` files, which this single-user app does not read. The app only reads and writes this local folder: the folder-sync app performs the network transfer and decides when it runs, so the game cannot force a sync or know when the other device's copy has arrived.
+
 ## For developers
 
 Running from the repository, the command line, the repository layout, building the bundle, tests and commit messages: [docs/DEVELOPMENT_GUIDE.md](docs/DEVELOPMENT_GUIDE.md). How it is put together: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

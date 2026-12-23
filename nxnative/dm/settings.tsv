@@ -246,6 +246,9 @@ DM_RUMBLE	int		debug,ios	?	haptics_apple.m
 DM_RUMBLE_GAIN	float		debug,ios	?	haptics_apple.m	
 DM_RUMBLE_LOG	str		debug	?	hle_hid.c	Count input values before deduplicating motors, including partially routed batches.
 DM_SAVE	str		app	?	saves_android.c nvn_mtl.m hle_fs.c	the save folder (the Android front end sets it)
+DM_SAVE_BACKUPS	bool	1	app	start	save_sync.c	keep a copy of the save this device starts from in <DM_SAVE>-backups (<date> start); 0 = off
+DM_SAVE_SYNC	str		app	start	save_sync.c	the cloud saves folder (a directory another app syncs, as NX2Apple/nxnative do); unset or 0 = off
+DM_SAVE_SYNC_CHOICE	str		app	start	save_sync.c	the player's conflict choice before the start: ask, cloud:<hash>, local:<hash>, local:none or offline
 DM_SCREEN_MATCH	str		debug,ios	?	front_mac.m	
 DM_SF_TRACE	str		debug	?	hle_sf.c	
 DM_SHADER_CBUF_BOUNDS	bool	0	profile	start	shader_vk.py	1 = translator treats RZ-based LDC offsets as unsigned absolute and clamps folded constant-buffer loads to the 64 KiB bank (shader_vk.py)
